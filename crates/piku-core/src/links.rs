@@ -115,6 +115,35 @@ pub fn source(input: &str) -> Result<Source, String> {
         url: id,
     })
 }
+/// b23.tv短链接可能跳往的B站地址：HTTP或HTTPS的b23.tv、bilibili.com（含子域名），不带账号或端口。
+pub fn short_link_hop(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str().is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            host == "b23.tv" || host == "bilibili.com" || host.ends_with(".bilibili.com")
+        })
+}
+/// 展开短链接时只在b23.tv内部跟随重定向；跳往bilibili.com等其他地址时停下，
+/// 只读取Location，不请求目标页面（无Cookie的请求常被B站以412拒绝）。
+pub fn short_link_follow(url: &Url) -> bool {
+    short_link_hop(url) && url.host_str().is_some_and(|host| host.eq_ignore_ascii_case("b23.tv"))
+}
+/// 把短链接重定向的Location解析为B站地址，HTTP改为HTTPS后再交给source()；非B站地址返回None。
+pub fn short_link_target(base: &Url, location: &str) -> Option<Url> {
+    let mut url = base.join(location).ok()?;
+    if !short_link_hop(&url) {
+        return None;
+    }
+    if url.scheme() == "http" {
+        url.set_scheme("https").ok()?;
+    }
+    Some(url)
+}
+/// 文件名主体的最大长度（UTF-16单位）。
+pub const NAME_UNITS: usize = 140;
 pub fn safe_name(name: &str) -> String {
     let mut units = 0;
     let mut value: String = name
@@ -128,7 +157,7 @@ pub fn safe_name(name: &str) -> String {
         })
         .take_while(|ch| {
             units += ch.len_utf16();
-            units <= 140
+            units <= NAME_UNITS
         })
         .collect();
     value = value.trim_end_matches(['.', ' ']).into();
@@ -189,6 +218,46 @@ mod tests {
             source("https://b23.tv/eOYc04u?foo=1").unwrap().url,
             "https://b23.tv/eOYc04u"
         );
+    }
+    #[test]
+    fn short_links_only_follow_bilibili_hops() {
+        for ok in [
+            "https://b23.tv/eOYc04u",
+            "https://www.bilibili.com/video/BV17x411w7KC?share_source=copy",
+            "https://m.bilibili.com/video/BV17x411w7KC",
+            "http://www.bilibili.com/video/BV17x411w7KC",
+        ] {
+            assert!(short_link_hop(&Url::parse(ok).unwrap()), "{ok}");
+        }
+        for bad in [
+            "ftp://www.bilibili.com/video/BV17x411w7KC",
+            "https://evil.test/BV17x411w7KC",
+            "https://bilibili.com.evil.test/",
+            "https://evilbilibili.com/",
+            "https://user@www.bilibili.com/",
+            "https://www.bilibili.com:8443/",
+        ] {
+            assert!(!short_link_hop(&Url::parse(bad).unwrap()), "{bad}");
+        }
+        // 只在b23.tv内部跟随，跳往B站页面时停下读取Location。
+        assert!(short_link_follow(&Url::parse("http://b23.tv/abc").unwrap()));
+        assert!(!short_link_follow(
+            &Url::parse("https://www.bilibili.com/video/BV17x411w7KC").unwrap()
+        ));
+        let base = Url::parse("https://b23.tv/eOYc04u").unwrap();
+        let target =
+            short_link_target(&base, "http://www.bilibili.com/video/BV17x411w7KC?x=1").unwrap();
+        assert_eq!(
+            target.as_str(),
+            "https://www.bilibili.com/video/BV17x411w7KC?x=1"
+        );
+        assert_eq!(source(target.as_str()).unwrap().key, "bili:BV17x411w7KC");
+        assert!(short_link_target(&base, "https://evil.test/BV17x411w7KC").is_none());
+        // 展开后仍停在b23.tv时，key不是bili:前缀，会被拒绝。
+        assert!(!source("https://b23.tv/eOYc04u")
+            .unwrap()
+            .key
+            .starts_with("bili:"));
     }
     #[test]
     fn filename_protects_reserved_paths() {

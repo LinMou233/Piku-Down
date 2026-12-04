@@ -40,6 +40,18 @@ pub fn theme_color(settings: &Value) -> tauri::window::Color {
 pub fn local_navigation(url: &tauri::Url) -> bool {
     url.scheme() == "tauri" || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
 }
+/// 窗口只能导航到应用自身页面。开发模式下页面来自devUrl（未设置devUrl时，
+/// tauri dev会用内置服务器，例如http://127.0.0.1:1430），只额外放行这个来源。
+pub fn navigation_guard(
+    app: &tauri::AppHandle,
+) -> impl Fn(&tauri::Url) -> bool + Send + 'static {
+    let dev = if tauri::is_dev() {
+        app.config().build.dev_url.as_ref().map(|url| url.origin())
+    } else {
+        None
+    };
+    move |url| local_navigation(url) || dev.as_ref().is_some_and(|origin| url.origin() == *origin)
+}
 pub fn boot_script(settings: &Value) -> String {
     let arch = match std::env::consts::ARCH {
         "x86" => "ia32",
@@ -118,7 +130,7 @@ impl DesktopHost for TauriHost {
             .decorations(false)
             .resizable(false)
             .initialization_script(boot_script(&settings))
-            .on_navigation(local_navigation)
+            .on_navigation(navigation_guard(&self.app))
             .build()
             .map_err(|_| "无法打开登录窗口")?;
         }

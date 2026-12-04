@@ -81,6 +81,26 @@ fn best_video(streams: &[Value], qn: u64) -> Option<&Value> {
                 .then_with(|| number(&a["bandwidth"]).cmp(&number(&b["bandwidth"])))
         })
 }
+/// B站画质档位对应的高度，供批次画质上限比较。未列出的档位改用DASH流的短边（竖屏按短边）；
+/// 仍无法确定时返回None（界面收到null），批次会把它视为超过上限。
+fn quality_height(qn: u64, stream: Option<&Value>) -> Option<u64> {
+    let known = match qn {
+        6 => Some(240),
+        16 => Some(360),
+        32 => Some(480),
+        64 | 74 => Some(720),
+        80 | 112 | 116 => Some(1080),
+        // 4K、HDR真彩、杜比视界
+        120 | 125 | 126 => Some(2160),
+        127 => Some(4320),
+        _ => None,
+    };
+    known.or_else(|| {
+        let stream = stream?;
+        let (width, height) = (number(&stream["width"]), number(&stream["height"]));
+        (width > 0 && height > 0).then(|| width.min(height))
+    })
+}
 fn external_formats(info: &Value) -> Vec<Value> {
     let mut groups: HashMap<String, (f64, Value)> = HashMap::new();
     for format in info["formats"].as_array().unwrap_or(&vec![]) {
@@ -123,7 +143,14 @@ fn external_formats(info: &Value) -> Vec<Value> {
         if hdr {
             label.push_str("·HDR");
         }
-        groups.insert(key, (score, json!({"id":id,"height":height,"fps":fps,"label":label,"available":true,"hasAudio":!text(format,"acodec").is_empty()&&format["acodec"]!="none"})));
+        // height供批次画质上限比较，与B站一致按短边（竖屏1080×1920算1080）；label仍显示像素高度。
+        let width = number(&format["width"]);
+        let short = if width > 0 && height > 0 {
+            width.min(height)
+        } else {
+            height
+        };
+        groups.insert(key, (score, json!({"id":id,"height":short,"fps":fps,"label":label,"available":true,"hasAudio":!text(format,"acodec").is_empty()&&format["acodec"]!="none"})));
     }
     let mut groups: Vec<_> = groups.into_values().collect();
     groups.sort_by(|a, b| {
@@ -138,6 +165,14 @@ fn external_formats(info: &Value) -> Vec<Value> {
             .then_with(|| b.0.total_cmp(&a.0))
     });
     groups.into_iter().map(|(_, value)| value).collect()
+}
+fn external_entry(record: &ExternalRecord, cid: &Value) -> Result<Value, String> {
+    record
+        .entries
+        .iter()
+        .find(|e| e["cid"] == *cid)
+        .cloned()
+        .ok_or_else(|| "请选择要下载的视频".into())
 }
 fn external_entries(info: &Value) -> Result<Vec<Value>, String> {
     if info["is_live"] == true
@@ -255,12 +290,23 @@ impl Backend {
             .ok()
             .is_some_and(|u| u.host_str() == Some("b23.tv"))
         {
-            let response = tokio::select! {r=self.bili.head(&source.url).header("Referer","https://www.bilibili.com/").timeout(Duration::from_secs(15)).send()=>r.map_err(|_|"短链接展开失败")?,_=cancel.cancelled()=>return Err("下载已取消".into())};
-            if !response.status().is_success() {
+            // short_links只在b23.tv内部跟随重定向；跳出b23.tv时停下，只读Location，不请求B站页面。
+            let response = tokio::select! {r=self.short_links.head(&source.url).header("Referer","https://www.bilibili.com/").timeout(Duration::from_secs(15)).send()=>r.map_err(|_|"短链接展开失败")?,_=cancel.cancelled()=>return Err("下载已取消".into())};
+            let expanded = if response.status().is_redirection() {
+                response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|location| links::short_link_target(response.url(), location))
+                    .ok_or("短链接没有指向B站视频")?
+            } else if response.status().is_success() {
+                response.url().clone()
+            } else {
                 return Err(format!("短链接展开失败：{}", response.status().as_u16()));
-            }
-            source = links::source(response.url().as_str())?;
-            if source.platform != "bilibili" || source.key.starts_with("b23:") {
+            };
+            source = links::source(expanded.as_str())?;
+            // 展开后仍是b23.tv（key为短链接本身）或不是视频页时都不接受。
+            if source.platform != "bilibili" || !source.key.starts_with("bili:") {
                 return Err("短链接没有指向B站视频".into());
             }
         }
@@ -279,18 +325,27 @@ impl Backend {
             json!({"bvid":info["bvid"],"title":info["title"],"owner":info["owner"]["name"],"cover":info["pic"],"duration":info["duration"],"pages":info["pages"].as_array().ok_or("视频没有可用分P")?.iter().map(|p|json!({"cid":p["cid"],"page":p["page"],"part":p["part"]})).collect::<Vec<_>>()}),
         )
     }
-    fn external_lookup(&self, key: &str, cid: &Value) -> Result<(ExternalRecord, Value), String> {
-        let parsed = self.parsed.lock();
-        let record = parsed
+    /// 取出仍在有效期内的解析结果副本。
+    pub fn external_record(&self, key: &str) -> Option<ExternalRecord> {
+        self.parsed
+            .lock()
             .get(key)
             .filter(|r| r.created.elapsed() < Duration::from_secs(1800))
+            .cloned()
+    }
+    fn external_lookup(&self, key: &str, cid: &Value) -> Result<(ExternalRecord, Value), String> {
+        let record = self
+            .external_record(key)
             .ok_or("解析结果已过期，请重新解析")?;
-        let entry = record
-            .entries
-            .iter()
-            .find(|e| e["cid"] == *cid)
-            .ok_or("请选择要下载的视频")?;
-        Ok((record.clone(), entry.clone()))
+        let entry = external_entry(&record, cid)?;
+        Ok((record, entry))
+    }
+    /// 下载时优先使用任务自带的解析结果，没有时才查解析缓存。
+    fn task_external(&self, opts: &Value, task: &Task) -> Result<(ExternalRecord, Value), String> {
+        match &task.external {
+            Some(record) => Ok((record.clone(), external_entry(record, &opts["cid"])?)),
+            None => self.external_lookup(text(opts, "bvid"), &opts["cid"]),
+        }
     }
     pub async fn formats(
         &self,
@@ -325,7 +380,7 @@ impl Backend {
                 }
             }
         }
-        let video:Vec<_>=accepted.iter().enumerate().map(|(index,id)|{let selected=best_video(&streams,number(id));json!({"id":id,"label":data["accept_description"][index],"available":selected.is_some()||(data["dash"].is_null()&&data["quality"]==*id),"fps":selected.map(|s|links::fps(&s["frameRate"]).max(links::fps(&s["frame_rate"]))).unwrap_or(0.0)})}).collect();
+        let video:Vec<_>=accepted.iter().enumerate().map(|(index,id)|{let selected=best_video(&streams,number(id));json!({"id":id,"label":data["accept_description"][index],"available":selected.is_some()||(data["dash"].is_null()&&data["quality"]==*id),"fps":selected.map(|s|links::fps(&s["frameRate"]).max(links::fps(&s["frame_rate"]))).unwrap_or(0.0),"height":quality_height(number(id),selected)})}).collect();
         Ok(
             json!({"video":video,"audio":data["dash"]["audio"].as_array().is_some_and(|a|!a.is_empty())||data["durl"].as_array().is_some_and(|a|!a.is_empty())}),
         )
@@ -338,7 +393,7 @@ impl Backend {
     ) -> Result<Value, String> {
         cancelled(&task.cancel)?;
         let external_record = if text(opts, "bvid").starts_with("external:") {
-            Some(self.external_lookup(text(opts, "bvid"), &opts["cid"])?.0)
+            Some(self.task_external(opts, task)?.0)
         } else {
             None
         };
@@ -355,14 +410,15 @@ impl Backend {
         } else {
             "mp4"
         };
-        let target = task.folder.join(format!(
-            "{}.{extension}",
-            links::safe_name(text(opts, "title"))
-        ));
-        task.files.lock().target = Some(target.clone());
-        if tokio::fs::symlink_metadata(&target).await.is_ok() {
-            return Err("同名文件已存在，请更换目录或文件名".into());
-        }
+        // 单视频与批次都经过同一登记，彼此同名时单视频在下载前就报错，不会到发布时才失败。
+        let target = self
+            .reserve_target(
+                task,
+                &links::safe_name(text(opts, "title")),
+                extension,
+                opts["uniqueName"] == true,
+            )
+            .await?;
         let temp = tempfile::Builder::new()
             .prefix(".bilidown-")
             .tempdir_in(&task.folder)
@@ -437,7 +493,7 @@ impl Backend {
         extension: &str,
         progress: Progress,
     ) -> Result<PathBuf, String> {
-        let (record, entry) = self.external_lookup(text(opts, "bvid"), &opts["cid"])?;
+        let (record, entry) = self.task_external(opts, task)?;
         let cookie = self.cookie_file(&record.source.platform, &record.access)?;
         let (exe, mut args) = self.extractor(&task.cancel, progress.clone()).await?;
         if let Some(cookie) = &cookie {
@@ -568,8 +624,14 @@ impl Backend {
                 .collect();
             let measured = futures_util::future::join_all(candidates.into_iter().map(
                 |mut stream| async move {
-                    if let Some(url) = stream_urls(&stream).first() {
-                        if let Ok(info) = process::inspect_remote(ffmpeg, url, &task.cancel).await {
+                    // 优先用HTTPS地址探测帧率；只有HTTP地址的B站CDN节点也可探测（白名单为http,tcp）。
+                    let mut urls: Vec<_> = stream_urls(&stream)
+                        .into_iter()
+                        .filter(|url| process::remote_protocols(url).is_some())
+                        .collect();
+                    urls.sort_by_key(|url| !url.starts_with("https://"));
+                    if let Some(url) = urls.into_iter().next() {
+                        if let Ok(info) = process::inspect_remote(ffmpeg, &url, &task.cancel).await {
                             if info["fps"].as_f64().is_some_and(|n| n > 0.0) {
                                 stream["frameRate"] = info["fps"].clone();
                                 stream["frame_rate"] = Value::Null;
@@ -822,6 +884,24 @@ mod tests {
     fn rejects_live_and_invalid_format_ids() {
         assert!(external_entries(&json!({"is_live":true})).is_err());
         assert!(external_formats(&json!({"formats":[{"format_id":"1;anything","height":720,"url":"https://example.test"}]})).is_empty());
+    }
+    #[test]
+    fn external_heights_use_the_short_side_for_vertical_videos() {
+        let info = json!({"formats":[{"format_id":"v","width":1080,"height":1920,"vcodec":"h264","acodec":"none","ext":"mp4","url":"https://example.test"}]});
+        let formats = external_formats(&info);
+        assert_eq!(formats[0]["height"], 1080);
+        assert_eq!(formats[0]["label"], "1920p");
+    }
+    #[test]
+    fn quality_heights_cover_4k_8k_and_dolby() {
+        assert_eq!(quality_height(80, None), Some(1080));
+        assert_eq!(quality_height(120, None), Some(2160));
+        assert_eq!(quality_height(126, None), Some(2160));
+        assert_eq!(quality_height(127, None), Some(4320));
+        // 未列出的档位按DASH流短边判断，竖屏不会被当成1920p。
+        let portrait = json!({"width":1080,"height":1920});
+        assert_eq!(quality_height(129, Some(&portrait)), Some(1080));
+        assert_eq!(quality_height(129, None), None);
     }
     #[test]
     fn chooses_high_fps_and_audio_encoding() {

@@ -1,6 +1,8 @@
 use crate::{
     backend::{text, Backend},
-    links, output,
+    links,
+    media::ExternalRecord,
+    output,
     process::Progress,
 };
 use parking_lot::Mutex;
@@ -28,6 +30,9 @@ pub struct Task {
     pub folder: PathBuf,
     pub cancel: CancellationToken,
     pub files: Arc<Mutex<TaskFiles>>,
+    /// 加入队列（单视频）或解析完成（批次）时取得的X/YouTube解析结果。
+    /// 任务排队较久时不受解析缓存30分钟过期或20条上限淘汰影响。
+    pub external: Option<ExternalRecord>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,19 +99,37 @@ impl Queue {
     pub fn has_work(&self) -> bool {
         self.jobs.values().any(|job| !ended(&job.view.state))
     }
+    /// 已派发（解析、下载或收尾中）且未结束的指定平台任务；只在排队、尚未开始的不算。
+    pub fn has_started_platform_work(&self, platform: &str) -> bool {
+        self.jobs.values().any(|job| {
+            job.started && job.view.platform == platform && !ended(&job.view.state)
+        })
+    }
+    /// 其他未结束任务已登记的目标文件。
+    fn reserved_targets(&self, id: &str) -> Vec<PathBuf> {
+        self.jobs
+            .values()
+            .filter(|job| job.task.id != id && !ended(&job.view.state))
+            .filter_map(|job| job.task.files.lock().target.clone())
+            .collect()
+    }
+    /// 单视频任务优先于排队中的批次任务，只等待空出的并发名额，不排在整个批次之后。
     pub fn dispatchable(&self) -> Vec<String> {
         if self.closing {
             return vec![];
         }
-        self.order
-            .iter()
-            .filter(|id| {
+        let ready = |source: &'static str| {
+            self.order.iter().filter(move |id| {
                 let j = &self.jobs[*id];
-                j.view.state == "queued"
+                j.view.source == source
+                    && j.view.state == "queued"
                     && !j.started
                     && !j.finishing
-                    && !(j.view.source == "batch" && self.paused)
+                    && !(source == "batch" && self.paused)
             })
+        };
+        ready("single")
+            .chain(ready("batch"))
             .take(self.concurrency.saturating_sub(self.running))
             .cloned()
             .collect()
@@ -143,6 +166,7 @@ impl Backend {
         platform: String,
         opts: Value,
         settings: Value,
+        external: Option<ExternalRecord>,
     ) -> Result<String, String> {
         let folder = self.download_folder(if source == "single" {
             &opts["folder"]
@@ -200,6 +224,7 @@ impl Backend {
                 folder,
                 cancel: CancellationToken::new(),
                 files: Arc::new(Mutex::new(TaskFiles::default())),
+                external,
             },
             opts,
             settings,
@@ -332,6 +357,7 @@ impl Backend {
                 parsed.platform,
                 json!({}),
                 settings.clone(),
+                None,
             ) {
                 Ok(id) => {
                     self.queue.lock().inputs.insert(parsed.key, id.clone());
@@ -349,16 +375,29 @@ impl Backend {
         )
     }
     pub async fn single(self: &Arc<Self>, opts: Value) -> DownloadResult {
-        let platform = if text(&opts, "bvid").starts_with("external:") {
-            self.parsed
-                .lock()
-                .get(text(&opts, "bvid"))
+        let key = text(&opts, "bvid");
+        // 加入队列时就取下解析结果，排队期间缓存过期或被其他解析挤掉都不影响下载。
+        let external = if key.starts_with("external:") {
+            self.external_record(key)
+        } else {
+            None
+        };
+        let platform = if key.starts_with("external:") {
+            external
+                .as_ref()
                 .map(|r| r.source.platform.clone())
                 .unwrap_or_default()
         } else {
             "bilibili".into()
         };
-        let id = self.enqueue("single", String::new(), platform, opts, json!({}))?;
+        let id = self.enqueue(
+            "single",
+            String::new(),
+            platform,
+            opts,
+            json!({}),
+            external,
+        )?;
         let receiver = self.queue.lock().jobs[&id].done.subscribe();
         self.pump();
         wait(receiver).await
@@ -383,7 +422,7 @@ impl Backend {
         }
     }
     async fn execute(self: Arc<Self>, id: String) {
-        let (task, source, input, mut opts, settings) = {
+        let (mut task, source, input, mut opts, settings) = {
             let q = self.queue.lock();
             let j = &q.jobs[&id];
             (
@@ -413,15 +452,16 @@ impl Backend {
         let result = async {
             if source == "batch" {
                 let parsed = self.parse_input(&input,settings["access"].as_str().unwrap_or("public"),&task.cancel,progress.clone()).await?;
+                if parsed["platform"].is_string() {
+                    task.external = self.external_record(text(&parsed,"bvid"));
+                }
                 let page = parsed["pages"].as_array().and_then(|pages|pages.first()).ok_or("没有可下载的视频")?;
                 let formats = self.formats(text(&parsed,"bvid"),&page["cid"],&task.cancel).await?;
                 let available:Vec<_> = formats["video"].as_array().ok_or("没有可用画质")?.iter().filter(|format|format["available"]==true).collect();
                 let maximum = settings["maxHeight"].as_u64().unwrap_or(0);
-                let height = regex::Regex::new(r"(\d{3,4})[pP]").unwrap();
-                let format = available.iter().find(|format| {
-                    maximum == 0 || height.captures(text(format,"label")).and_then(|capture|capture.get(1)).and_then(|number|number.as_str().parse::<u64>().ok()).unwrap_or(0) <= maximum
-                }).copied().or_else(||available.last().copied()).ok_or("当前视频没有可用画质")?;
-                opts = json!({"folder":task.folder,"bvid":parsed["bvid"],"cid":page["cid"],"qn":format["id"],"kind":"video","title":parsed["title"],"platform":parsed["platform"]});
+                let format = pick_format(&available, maximum).ok_or("当前视频没有可用画质")?;
+                // 批次按标题命名，同名时自动改为「标题 (2)」等，不会到发布时才失败。
+                opts = json!({"folder":task.folder,"bvid":parsed["bvid"],"cid":page["cid"],"qn":format["id"],"kind":"video","title":parsed["title"],"platform":parsed["platform"],"uniqueName":true});
                 let canonical = if parsed["platform"].is_string(){links::source(&input)?.key}else{format!("bili:{}",text(&parsed,"bvid"))};
                 let duplicate = {
                     let mut queue = self.queue.lock();
@@ -637,6 +677,56 @@ impl Backend {
         }
         Ok(())
     }
+    /// 选定目标文件并登记，其他未结束任务已登记的目标视为占用。批次（numbered）同名时
+    /// 依次尝试「标题 (2)」…「标题 (99)」；单视频不改名，同名在下载前就报错。
+    /// 磁盘检查在队列锁外进行，锁内只读取与登记，慢速或断开的磁盘不会卡住整个队列。
+    pub async fn reserve_target(
+        &self,
+        task: &Task,
+        stem: &str,
+        extension: &str,
+        numbered: bool,
+    ) -> Result<PathBuf, String> {
+        let names: Vec<PathBuf> = (1..=if numbered { 99 } else { 1 })
+            .map(|n| task.folder.join(numbered_name(stem, n, extension)))
+            .collect();
+        for _ in 0..10 {
+            let reserved = self.queue.lock().reserved_targets(&task.id);
+            let candidates = names.clone();
+            let free = tokio::task::spawn_blocking(move || {
+                candidates.into_iter().find(|candidate| {
+                    !reserved.iter().any(|r| same_file_name(r, candidate))
+                        && std::fs::symlink_metadata(candidate).is_err()
+                })
+            })
+            .await
+            .map_err(|_| "无法检查目标文件")?;
+            let Some(candidate) = free else {
+                return Err(if numbered {
+                    "同名文件过多，请更换下载目录"
+                } else {
+                    "同名文件已存在，请更换目录或文件名"
+                }
+                .into());
+            };
+            // 磁盘检查期间其他任务可能登记了同一名称，锁内复查后再登记。
+            let registered = {
+                let q = self.queue.lock();
+                let taken = q
+                    .reserved_targets(&task.id)
+                    .iter()
+                    .any(|r| same_file_name(r, &candidate));
+                if !taken {
+                    task.files.lock().target = Some(candidate.clone());
+                }
+                !taken
+            };
+            if registered {
+                return Ok(candidate);
+            }
+        }
+        Err("无法选定目标文件，请稍后重试".into())
+    }
     pub fn clear_queue(&self) -> Result<Value, String> {
         let mut q = self.queue.lock();
         if q.jobs
@@ -659,6 +749,47 @@ impl Backend {
         drop(q);
         Ok(self.snapshot())
     }
+}
+/// 批次画质上限：按formats()给出的数字高度选择不超过上限的最高画质。
+/// 高度未知（null或0）视为超过上限，4K、8K、杜比视界等不会被误放行；
+/// 全部超过上限时退回已知高度中最低的一档。
+fn pick_format<'a>(available: &[&'a Value], maximum: u64) -> Option<&'a Value> {
+    let height = |format: &Value| format["height"].as_u64().filter(|h| *h > 0);
+    available
+        .iter()
+        .copied()
+        .find(|format| maximum == 0 || height(format).is_some_and(|h| h <= maximum))
+        .or_else(|| {
+            available
+                .iter()
+                .copied()
+                .filter_map(|format| height(format).map(|h| (h, format)))
+                .min_by_key(|(h, _)| *h)
+                .map(|(_, format)| format)
+        })
+        .or_else(|| available.last().copied())
+}
+/// n=1时为「标题.扩展名」，否则为「标题 (n).扩展名」。加序号时先按序号长度截短标题，
+/// 文件名主体不超过safe_name的上限，路径不会因序号变长。
+fn numbered_name(stem: &str, n: u32, extension: &str) -> String {
+    if n == 1 {
+        return format!("{stem}.{extension}");
+    }
+    let suffix = format!(" ({n})");
+    let budget = links::NAME_UNITS.saturating_sub(suffix.encode_utf16().count());
+    let mut units = 0;
+    let stem: String = stem
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= budget
+        })
+        .collect();
+    format!("{stem}{suffix}.{extension}")
+}
+fn same_file_name(a: &std::path::Path, b: &std::path::Path) -> bool {
+    // Windows文件名不区分大小写。
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 /// 任务收尾状态：已发布即完成（清理问题记为警告）；未发布时清理失败优先于取消与跳过。
 fn final_state(
@@ -744,6 +875,7 @@ mod tests {
                 "bilibili".into(),
                 json!({"folder":dir.path()}),
                 json!({}),
+                None,
             )
             .unwrap();
         assert_eq!(b.queue.lock().dispatchable(), vec![id]);
@@ -900,6 +1032,7 @@ mod tests {
                 "bilibili".into(),
                 json!({"folder":dir.path()}),
                 json!({}),
+                None,
             )
             .unwrap();
         mark(&b, &running, true, false, "downloading");
@@ -941,6 +1074,7 @@ mod tests {
                 "bilibili".into(),
                 json!({"folder":dir.path()}),
                 json!({}),
+                None,
             )
             .unwrap();
         let mut q = b.queue.lock();
@@ -966,6 +1100,141 @@ mod tests {
             "历史保存失败；暂存清理失败"
         );
         assert_eq!(join_warnings(None, None), "");
+    }
+    #[test]
+    fn single_jobs_take_the_next_free_slot_before_queued_batch_jobs() {
+        let (dir, b) = backend();
+        b.add_batch(
+            "BV17x411w7KC\nhttps://youtu.be/jNQXAC9IVRw",
+            json!({"folder":dir.path()}),
+        )
+        .unwrap();
+        let single = b
+            .enqueue(
+                "single",
+                "".into(),
+                "bilibili".into(),
+                json!({"folder":dir.path()}),
+                json!({}),
+                None,
+            )
+            .unwrap();
+        let mut q = b.queue.lock();
+        q.paused = false;
+        q.concurrency = 1;
+        assert_eq!(q.dispatchable(), vec![single.clone()]);
+        q.concurrency = 2;
+        let ids = q.dispatchable();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], single);
+    }
+    #[test]
+    fn quality_cap_uses_numeric_height_and_rejects_unknown_heights() {
+        let formats = [
+            json!({"id":127,"label":"8K 超高清","height":4320}),
+            json!({"id":126,"label":"杜比视界","height":2160}),
+            json!({"id":129,"label":"新档位","height":null}),
+            json!({"id":80,"label":"1080P 高清","height":1080}),
+            json!({"id":64,"label":"720P 高清","height":720}),
+        ];
+        let available: Vec<_> = formats.iter().collect();
+        assert_eq!(pick_format(&available, 1080).unwrap()["id"], 80);
+        assert_eq!(pick_format(&available, 720).unwrap()["id"], 64);
+        assert_eq!(pick_format(&available, 0).unwrap()["id"], 127);
+        // 全部超过上限时取已知高度最低的一档，而不是高度未知的格式。
+        assert_eq!(pick_format(&available, 360).unwrap()["id"], 64);
+        let unknown = [json!({"id":"a","height":0}), json!({"id":"b"})];
+        let available: Vec<_> = unknown.iter().collect();
+        assert_eq!(pick_format(&available, 1080).unwrap()["id"], "b");
+    }
+    #[tokio::test]
+    async fn batch_targets_with_the_same_title_get_numbered_names() {
+        let (dir, b) = backend();
+        let r = b
+            .add_batch(
+                "BV17x411w7KC\nhttps://youtu.be/jNQXAC9IVRw\nhttps://x.com/i/web/status/123",
+                json!({"folder":dir.path()}),
+            )
+            .unwrap();
+        let tasks: Vec<Task> = {
+            let q = b.queue.lock();
+            r["added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| q.jobs[id.as_str().unwrap()].task.clone())
+                .collect()
+        };
+        std::fs::write(dir.path().join("Same.mp4"), b"published").unwrap();
+        // 磁盘上已有同名文件。
+        let first = b.reserve_target(&tasks[0], "Same", "mp4", true).await.unwrap();
+        assert_eq!(first, dir.path().join("Same (2).mp4"));
+        // 另一个未结束任务已登记同名目标。
+        let second = b.reserve_target(&tasks[1], "Same", "mp4", true).await.unwrap();
+        assert_eq!(second, dir.path().join("Same (3).mp4"));
+        // 大小写不同也视为同名（Windows文件名不区分大小写）。
+        assert_eq!(
+            b.reserve_target(&tasks[2], "SAME (3)", "mp4", true)
+                .await
+                .unwrap(),
+            dir.path().join("SAME (3) (2).mp4")
+        );
+        // 重新登记自己的目标不会被自己占用。
+        assert_eq!(
+            b.reserve_target(&tasks[0], "Same", "mp4", true).await.unwrap(),
+            first
+        );
+        // 单视频不改名：磁盘同名或被其他任务登记时都在下载前报错。
+        assert!(b
+            .reserve_target(&tasks[2], "Same", "mp4", false)
+            .await
+            .is_err());
+        assert!(b
+            .reserve_target(&tasks[2], "SAME (3)", "mp4", false)
+            .await
+            .is_err());
+        // 已结束任务的登记不再占用名称。
+        b.queue
+            .lock()
+            .jobs
+            .get_mut(&tasks[1].id)
+            .unwrap()
+            .view
+            .state = "failed".into();
+        assert_eq!(
+            b.reserve_target(&tasks[2], "Same", "mp4", true).await.unwrap(),
+            dir.path().join("Same (3).mp4")
+        );
+    }
+    #[test]
+    fn numbered_names_stay_within_the_name_limit() {
+        let stem = "a".repeat(links::NAME_UNITS);
+        assert_eq!(numbered_name(&stem, 1, "mp4"), format!("{stem}.mp4"));
+        let name = numbered_name(&stem, 12, "mp4");
+        assert_eq!(name, format!("{} (12).mp4", "a".repeat(links::NAME_UNITS - 5)));
+        let emoji = numbered_name(&"🦀".repeat(70), 2, "mp4");
+        assert!(emoji.trim_end_matches(".mp4").encode_utf16().count() <= links::NAME_UNITS);
+    }
+    #[test]
+    fn platform_work_only_counts_started_unfinished_jobs_of_that_platform() {
+        let (dir, b) = backend();
+        let r = b
+            .add_batch(
+                "BV17x411w7KC\nhttps://youtu.be/jNQXAC9IVRw",
+                json!({"folder":dir.path()}),
+            )
+            .unwrap();
+        let bili = r["added"][0].as_str().unwrap().to_owned();
+        let youtube = r["added"][1].as_str().unwrap().to_owned();
+        // 只在排队的任务不算。
+        assert!(!b.queue.lock().has_started_platform_work("bilibili"));
+        mark(&b, &bili, true, false, "downloading");
+        mark(&b, &youtube, true, false, "downloading");
+        assert!(b.queue.lock().has_started_platform_work("bilibili"));
+        b.queue.lock().jobs.get_mut(&bili).unwrap().view.state = "completed".into();
+        let q = b.queue.lock();
+        assert!(!q.has_started_platform_work("bilibili"));
+        assert!(q.has_started_platform_work("youtube"));
     }
     #[test]
     fn simultaneous_submissions_do_not_duplicate_input() {
