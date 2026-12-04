@@ -78,7 +78,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .decorations(false)
         .background_color(host::theme_color(&settings))
         .initialization_script(boot)
-        .on_navigation(host::local_navigation)
+        .on_navigation(host::navigation_guard(app.handle()))
         .build()?;
     Ok(())
 }

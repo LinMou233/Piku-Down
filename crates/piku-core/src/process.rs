@@ -292,8 +292,13 @@ pub async fn inspect_remote(
     input: &str,
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value, String> {
+    // CDN返回的地址直接交给ffmpeg：用协议白名单挡住file、concat等协议（包括重定向到这些协议），
+    // 避免读取本机文件。
+    let protocols = remote_protocols(input).ok_or("不支持的媒体地址")?;
     let args = vec![
         "-hide_banner".into(),
+        "-protocol_whitelist".into(),
+        protocols.into(),
         "-rw_timeout".into(),
         "12000000".into(),
         "-user_agent".into(),
@@ -305,6 +310,22 @@ pub async fn inspect_remote(
     ];
     let output = run_inner(exe, &args, cancel, Duration::from_secs(15), None).await?;
     Ok(probe_text(&String::from_utf8_lossy(&output.stderr)))
+}
+/// 远程媒体地址可用的ffmpeg协议白名单：HTTPS任意主机；明文HTTP只限B站CDN
+/// （部分PCDN节点只有HTTP地址）。其他协议与带账号的地址一律拒绝。
+pub fn remote_protocols(input: &str) -> Option<&'static str> {
+    let url = url::Url::parse(input).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    match url.scheme() {
+        "https" => Some("https,tls,tcp"),
+        "http" if host.ends_with(".bilivideo.com") || host.ends_with(".bilivideo.cn") => {
+            Some("http,tcp")
+        }
+        _ => None,
+    }
 }
 fn probe_text(input: &str) -> serde_json::Value {
     let line = input
@@ -373,6 +394,27 @@ mod tests {
             super::failure_detail(&[b'x'; 600]).unwrap().chars().count(),
             240
         );
+    }
+    #[test]
+    fn remote_probe_whitelists_https_and_bilibili_cdn_http() {
+        assert_eq!(
+            super::remote_protocols("https://upos-sz-mirror.bilivideo.com/a.m4s?e=1"),
+            Some("https,tls,tcp")
+        );
+        assert_eq!(
+            super::remote_protocols("http://xy1x2x3x4xy.mcdn.bilivideo.cn:4483/a.m4s"),
+            Some("http,tcp")
+        );
+        for bad in [
+            "http://example.test/a.m4s",
+            "http://bilivideo.com.evil.test/a.m4s",
+            "file:///C:/Windows/win.ini",
+            "concat:a|b",
+            "https://user:pw@example.test/a",
+            "C:\\Windows\\win.ini",
+        ] {
+            assert_eq!(super::remote_protocols(bad), None, "{bad}");
+        }
     }
     #[test]
     fn reads_only_video_metadata() {

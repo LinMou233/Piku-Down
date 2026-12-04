@@ -64,9 +64,30 @@ fn cancelled_request(cancel: &CancellationToken) -> Result<(), String> {
         Ok(())
     }
 }
+fn nav_conclusion(body: &Value) -> NavState {
+    let data = &body["data"];
+    match body["code"].as_i64() {
+        Some(0) if data["isLogin"] == true => NavState::LoggedIn(
+            json!({"logged":true,"name":data["uname"],"face":data["face"],"mid":data["mid"],"level":data["level_info"]["current_level"],"vip":data["vipStatus"]==1,"vipLabel":data["vip_label"]["text"].as_str().unwrap_or("大会员"),"vipDue":data["vipDueDate"]}),
+        ),
+        Some(0) if data["isLogin"] == false => NavState::LoggedOut,
+        Some(-101) => NavState::LoggedOut,
+        _ => NavState::Unknown(format!(
+            "B站返回{}：{}",
+            body["code"],
+            text(body, "message")
+        )),
+    }
+}
 pub struct CookieRecord {
     pub text: String,
     pub persistent: bool,
+}
+/// nav接口的结论。只有-101或isLogin=false才算确认未登录；网络错误、412风控等都是无法确认。
+enum NavState {
+    LoggedIn(Value),
+    LoggedOut,
+    Unknown(String),
 }
 pub struct Backend {
     _profile_lock: std::fs::File,
@@ -74,6 +95,8 @@ pub struct Backend {
     pub host: Arc<dyn DesktopHost>,
     pub client: reqwest::Client,
     pub bili: reqwest::Client,
+    /// 只用于展开b23.tv短链接：只在b23.tv内部跟随重定向，不带登录Cookie。
+    pub short_links: reqwest::Client,
     pub jar: Arc<Jar>,
     pub runtime: Runtime,
     pub store: Mutex<()>,
@@ -120,7 +143,7 @@ impl Backend {
             }
         }
         let client = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 Piku-Down/1.7.1")
+            .user_agent("Mozilla/5.0 Piku-Down/1.7.2")
             .connect_timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()?;
@@ -129,6 +152,20 @@ impl Backend {
             .cookie_provider(jar.clone())
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::limited(10))
+            .build()?;
+        let short_links = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0")
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("短链接重定向次数过多")
+                } else if crate::links::short_link_follow(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    // 跳出b23.tv时停下，由调用方读取Location判断是否为B站视频，不请求目标页面。
+                    attempt.stop()
+                }
+            }))
             .build()?;
         let private = root.join("private-temp");
         if private.exists() {
@@ -142,6 +179,7 @@ impl Backend {
             host,
             client,
             bili,
+            short_links,
             jar,
             runtime,
             store: Mutex::new(()),
@@ -370,12 +408,17 @@ impl Backend {
         file.flush().map_err(|_| "无法刷新Cookie暂存文件")?;
         Ok(Some(file))
     }
-    pub async fn api(&self, url: &str, cancel: &CancellationToken) -> Result<Value, String> {
+    /// 请求B站接口，返回完整响应（含code与message），不检查业务状态码。
+    async fn api_body(&self, url: &str, cancel: &CancellationToken) -> Result<Value, String> {
         let result = tokio::select! {r=self.bili.get(url).header("Referer","https://www.bilibili.com/").timeout(Duration::from_secs(15)).send()=>r.map_err(|_|"B站网络请求失败")?,_=cancel.cancelled()=>return Err("下载已取消".into())};
         if !result.status().is_success() {
             return Err(format!("B站网络请求失败：{}", result.status().as_u16()));
         }
         let value: Value = tokio::select! {r=result.json()=>r.map_err(|_|"B站返回数据无效")?,_=cancel.cancelled()=>return Err("下载已取消".into())};
+        Ok(value)
+    }
+    pub async fn api(&self, url: &str, cancel: &CancellationToken) -> Result<Value, String> {
+        let value = self.api_body(url, cancel).await?;
         if value["code"].as_i64().unwrap_or(-1) != 0 {
             // 只有原本已登录时，-101才代表登录失效；访客请求不应清空缓存或广播状态。
             if value["code"] == -101 && self.profile.lock()["logged"] == true {
@@ -470,35 +513,63 @@ impl Backend {
             .unwrap_or(false)
     }
     pub async fn account(&self) -> Value {
+        let value = self.check_account().await;
+        self.emit("authStateChanged", value.clone());
+        value
+    }
+    /// 检查并更新登录状态，但不通知界面；由调用方决定何时发出authStateChanged。
+    async fn check_account(&self) -> Value {
         if !self.has_bili_session() {
             let value = json!({"logged":false});
             let previous = std::mem::replace(&mut *self.profile.lock(), value.clone());
             if previous["logged"] == true {
                 self.invalidate_play();
             }
-            self.emit("authStateChanged", value.clone());
             return value;
         }
-        let value = match self
-            .api(
-                "https://api.bilibili.com/x/web-interface/nav",
-                &self.lifetime,
-            )
-            .await
-        {
-            Ok(data) if data["isLogin"] == true => {
-                json!({"logged":true,"name":data["uname"],"face":data["face"],"mid":data["mid"],"level":data["level_info"]["current_level"],"vip":data["vipStatus"]==1,"vipLabel":data["vip_label"]["text"].as_str().unwrap_or("大会员"),"vipDue":data["vipDueDate"]})
+        let value = match self.nav_state().await {
+            NavState::LoggedIn(profile) => profile,
+            NavState::LoggedOut => json!({"logged":false}),
+            NavState::Unknown(error) => {
+                // 网络错误或412风控时无法确认登录状态：沿用原状态，不清空播放地址缓存，
+                // 进行中的解析不会因此失败。界面看到error字段会提示稍后重试。
+                let mut value = self.profile.lock().clone();
+                value["error"] = json!(error);
+                return value;
             }
-            Ok(_) => json!({"logged":false}),
-            Err(error) => json!({"logged":false,"error":error}),
         };
         let previous = self.profile.lock().clone();
         if previous["mid"] != value["mid"] || previous["logged"] != value["logged"] {
             self.invalidate_play();
         }
         *self.profile.lock() = value.clone();
-        self.emit("authStateChanged", value.clone());
         value
+    }
+    /// 扫码登录后仍无法确认账号时，在后台每隔10秒重新检查（最多5次），确认后界面自动更新。
+    fn recheck_account_later(self: Arc<Self>) {
+        tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => (),
+                    _ = self.lifetime.cancelled() => return,
+                }
+                if self.account().await.get("error").is_none() {
+                    return;
+                }
+            }
+        });
+    }
+    async fn nav_state(&self) -> NavState {
+        match self
+            .api_body(
+                "https://api.bilibili.com/x/web-interface/nav",
+                &self.lifetime,
+            )
+            .await
+        {
+            Ok(body) => nav_conclusion(&body),
+            Err(error) => NavState::Unknown(error),
+        }
     }
     async fn choose(
         &self,
@@ -596,8 +667,11 @@ impl Backend {
             "account" => Ok(self.account().await),
             "authState" => Ok(self.profile.lock().clone()),
             "logout" => {
-                self.set_paused(true);
-                self.cancel_all(false).await?;
+                // 只有B站任务使用登录凭证。有B站任务正在进行时拒绝退出，交由用户自行等待或取消；
+                // 只在排队的B站任务保留，之后以访客身份运行。不取消任何下载，X/YouTube任务也不受影响。
+                if self.queue.lock().has_started_platform_work("bilibili") {
+                    return Err("B站任务正在下载，请等待完成或取消后再退出登录".into());
+                }
                 self.invalidate_play();
                 self.remove_secret("bili-session.bin")?;
                 self.clear_bili();
@@ -642,8 +716,24 @@ impl Backend {
                 url.query_pairs_mut().append_pair("qrcode_key", &key);
                 let data = self.api(url.as_str(), &self.lifetime).await?;
                 if data["code"] == 0 {
-                    let profile = self.account().await;
-                    if profile["logged"] != true {
+                    let mut profile = self.check_account().await;
+                    // 扫码已确认后nav偶发失败（网络、412）时稍后重试，不让这次登录作废。
+                    // 重试期间不通知界面，结束后只发一次最终状态。
+                    for _ in 0..2 {
+                        if profile.get("error").is_none() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(1500)) => (),
+                            _ = self.lifetime.cancelled() => return Err("程序正在关闭".into()),
+                        }
+                        profile = self.check_account().await;
+                    }
+                    self.emit("authStateChanged", profile.clone());
+                    // 确认未登录（-101或isLogin=false）才拒绝；仍无法确认时，
+                    // 登录接口已下发的会话照常保存，界面按error提示稍后重试。
+                    let unconfirmed = profile.get("error").is_some() && self.has_bili_session();
+                    if profile["logged"] != true && !unconfirmed {
                         return Err("登录尚未验证，请稍后重试".into());
                     }
                     if let Some(cookies) = self
@@ -651,6 +741,9 @@ impl Backend {
                         .cookies(&url::Url::parse("https://api.bilibili.com/").unwrap())
                     {
                         self.secret_write("bili-session.bin", cookies.as_bytes())?;
+                    }
+                    if unconfirmed {
+                        self.clone().recheck_account_later();
                     }
                     let _ = self.host.close_login();
                 }
@@ -1164,6 +1257,67 @@ mod tests {
         assert_eq!(profile, json!({"logged":false}));
         assert_eq!(backend.auth_epoch.load(Ordering::SeqCst), epoch);
         assert_eq!(backend.play_cache.lock().len(), 1);
+    }
+    #[test]
+    fn only_definite_nav_answers_change_login_state() {
+        assert!(matches!(
+            nav_conclusion(&json!({"code":0,"data":{"isLogin":true,"uname":"u","mid":1}})),
+            NavState::LoggedIn(profile) if profile["mid"] == 1
+        ));
+        assert!(matches!(
+            nav_conclusion(&json!({"code":-101,"message":"账号未登录","data":{"isLogin":false}})),
+            NavState::LoggedOut
+        ));
+        assert!(matches!(
+            nav_conclusion(&json!({"code":0,"data":{"isLogin":false}})),
+            NavState::LoggedOut
+        ));
+        for body in [
+            json!({"code":-412,"message":"请求被拦截"}),
+            json!({"code":0,"data":{}}),
+            json!({"message":"invalid"}),
+        ] {
+            assert!(matches!(nav_conclusion(&body), NavState::Unknown(_)), "{body}");
+        }
+    }
+    #[tokio::test]
+    async fn logout_refuses_while_bilibili_jobs_run_and_leaves_other_jobs_alone() {
+        let (dir, b) = backend();
+        let r = b
+            .add_batch(
+                "BV17x411w7KC\nav170001\nhttps://youtu.be/jNQXAC9IVRw",
+                json!({"folder":dir.path()}),
+            )
+            .unwrap();
+        let bili = r["added"][0].as_str().unwrap().to_owned();
+        let queued_bili = r["added"][1].as_str().unwrap().to_owned();
+        let youtube = r["added"][2].as_str().unwrap().to_owned();
+        {
+            let mut q = b.queue.lock();
+            let job = q.jobs.get_mut(&bili).unwrap();
+            job.started = true;
+            job.view.state = "downloading".into();
+        }
+        assert!(b
+            .clone()
+            .dispatch(WindowRole::Main, "logout", vec![])
+            .await
+            .is_err());
+        assert!(!b.queue.lock().jobs[&bili].task.cancel.is_cancelled());
+        b.queue.lock().jobs.get_mut(&bili).unwrap().view.state = "completed".into();
+        // 只在排队的B站任务不阻止退出，也不会被取消。
+        assert_eq!(
+            b.clone()
+                .dispatch(WindowRole::Main, "logout", vec![])
+                .await
+                .unwrap(),
+            json!(true)
+        );
+        let q = b.queue.lock();
+        for id in [&queued_bili, &youtube] {
+            assert_eq!(q.jobs[id].view.state, "queued");
+            assert!(!q.jobs[id].task.cancel.is_cancelled());
+        }
     }
     #[test]
     fn settings_are_sanitized_on_read() {
