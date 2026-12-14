@@ -2,9 +2,10 @@ use crate::process::Progress;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Read, Write},
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tokio_util::sync::CancellationToken;
@@ -19,7 +20,7 @@ enum Kind {
 struct Asset {
     gate: Mutex<()>,
     // 下载锁与校验缓存分离，读取状态不必等待网络。
-    checked: Mutex<Option<Stamp>>,
+    checked: Mutex<Option<CheckedFile>>,
     name: &'static str,
     url: String,
     hash: &'static str,
@@ -51,8 +52,7 @@ fn asset(
         max,
     }
 }
-fn digest(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+fn digest(file: &mut File) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -64,14 +64,75 @@ fn digest(path: &Path) -> std::io::Result<String> {
     }
     Ok(hex::encode(hash.finalize()))
 }
-type Stamp = (u64, SystemTime);
+
+type FileId = (u64, [u8; 16]);
+
+struct CheckedFile {
+    id: Option<FileId>,
+    // 保持只读共享，直到缓存被替换或 Runtime 退出。
+    #[cfg(windows)]
+    _guard: File,
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // 句柄在调用期间有效，缓冲区与 FileIdInfo 的结构和长度一致。
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+impl CheckedFile {
+    fn open(path: &Path, expected: &str, cached: Option<FileId>) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            };
+            options
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(windows)]
+        let id = file_id(&file);
+        #[cfg(not(windows))]
+        let id = None;
+        // 只有旧句柄仍锁定同一个文件时才复用校验结果。
+        if (id.is_none() || id != cached) && digest(&mut file)? != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            id,
+            #[cfg(windows)]
+            _guard: file,
+        })
+    }
+}
 
 fn extract_and_verify(
     archive: PathBuf,
     destination: PathBuf,
     kind: Kind,
     expected: &str,
-) -> Result<(PathBuf, Option<Stamp>), String> {
+) -> Result<PathBuf, String> {
     const LIMIT: u64 = 400 * 1024 * 1024;
     let executable = match kind {
         // 原生 EXE 已经写入同卷暂存目录，直接校验磁盘内容后移动。
@@ -96,13 +157,8 @@ fn extract_and_verify(
             destination
         }
     };
-    if digest(&executable).map_err(|_| "组件校验失败")? != expected {
-        return Err("组件 EXE 校验失败".into());
-    }
-    let stamp = std::fs::metadata(&executable)
-        .ok()
-        .and_then(|m| Some((m.len(), m.modified().ok()?)));
-    Ok((executable, stamp))
+    CheckedFile::open(&executable, expected, None).map_err(|_| "组件 EXE 校验失败")?;
+    Ok(executable)
 }
 
 async fn request_asset(
@@ -197,37 +253,48 @@ impl Runtime {
             assets,
         }
     }
-    async fn verified(&self, asset: &Asset) -> bool {
-        let mut checked = asset.checked.lock().await;
+    async fn check_file(
+        &self,
+        asset: &Asset,
+        previous: Option<&CheckedFile>,
+    ) -> io::Result<CheckedFile> {
         let path = self.path(asset.name);
-        let stamp = tokio::fs::metadata(&path)
-            .await
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| Some((m.len(), m.modified().ok()?)));
-        let Some(stamp) = stamp else {
-            *checked = None;
-            return false;
-        };
-        if *checked == Some(stamp) {
-            return true;
-        }
+        let cached = previous.and_then(|file| file.id);
         let hash = asset.raw;
-        let ok = tokio::task::spawn_blocking(move || digest(&path).is_ok_and(|d| d == hash))
-            .await
-            .unwrap_or(false);
-        *checked = ok.then_some(stamp);
-        ok
+        tokio::task::spawn_blocking(move || CheckedFile::open(&path, hash, cached)).await?
+    }
+    async fn verified(&self, asset: &Asset) -> Result<bool, String> {
+        let mut checked = asset.checked.lock().await;
+        match self.check_file(asset, checked.as_ref()).await {
+            Ok(file) => {
+                *checked = Some(file);
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                *checked = None;
+                Ok(false)
+            }
+            // 文件正被写入等临时错误不触发重新下载。
+            Err(_) => Err("组件校验失败".into()),
+        }
     }
     pub fn path(&self, key: &str) -> PathBuf {
         self.root.join(key)
     }
     pub async fn status(&self) -> serde_json::Value {
-        let installed =
-            futures_util::future::join_all(self.assets.iter().map(|a| self.verified(a)))
-                .await
-                .into_iter()
-                .all(|ok| ok);
+        // 设置页可以复用执行中的校验，但单纯查询不长期锁住组件。
+        let installed = futures_util::future::join_all(self.assets.iter().map(|a| async {
+            let checked = a.checked.lock().await;
+            self.check_file(a, checked.as_ref()).await.is_ok()
+        }))
+        .await
+        .into_iter()
+        .all(|ok| ok);
         serde_json::json!({"supported":true,"installed":installed,"version":VERSION,"reason":"","architecture":std::env::consts::ARCH})
     }
     pub async fn ensure(
@@ -248,7 +315,7 @@ impl Runtime {
             guard = a.gate.lock() => guard,
         };
         let target = self.path(key);
-        if self.verified(a).await {
+        if self.verified(a).await? {
             if cancel.is_cancelled() {
                 return Err("下载已取消".into());
             }
@@ -320,7 +387,7 @@ impl Runtime {
         let extracted = temp.path().join("verified.exe");
         let kind = a.kind;
         let expected = a.raw;
-        let (executable, stamp) = tokio::task::spawn_blocking(move || {
+        let executable = tokio::task::spawn_blocking(move || {
             extract_and_verify(archive, extracted, kind, expected)
         })
         .await
@@ -331,8 +398,11 @@ impl Runtime {
         tokio::fs::rename(executable, &target)
             .await
             .map_err(|_| "无法更新下载组件")?;
-        *a.checked.lock().await = stamp;
         temp.close().map_err(|_| "组件已保存，但暂存清理失败")?;
+        // 改名后重新打开最终文件，校验并持有实际执行的文件。
+        if !self.verified(a).await? {
+            return Err("组件 EXE 校验失败".into());
+        }
         Ok(target)
     }
     pub async fn ensure_all(
@@ -374,20 +444,100 @@ mod tests {
         reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
+    fn test_runtime(root: &Path) -> Runtime {
+        let mut runtime = Runtime::new(root, client());
+        let hash = Box::leak(digest_bytes(b"complete").into_boxed_str());
+        runtime.root = root.to_owned();
+        runtime.assets = vec![asset(
+            "tool.exe",
+            String::new(),
+            hash,
+            hash,
+            Kind::Executable,
+            20,
+        )];
+        runtime
+    }
+
     #[tokio::test]
     async fn verified_components_are_rechecked_when_the_file_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut runtime = Runtime::new(dir.path(), client());
-        runtime.root = dir.path().to_owned();
-        let hash: &'static str = Box::leak(digest_bytes(b"complete").into_boxed_str());
-        let asset = asset("tool.exe", String::new(), hash, hash, Kind::Executable, 1);
-        assert!(!runtime.verified(&asset).await);
-        std::fs::write(dir.path().join("tool.exe"), b"complete").unwrap();
-        assert!(runtime.verified(&asset).await);
-        assert!(asset.checked.lock().await.is_some());
-        std::fs::write(dir.path().join("tool.exe"), b"tampered!").unwrap();
-        assert!(!runtime.verified(&asset).await);
-        assert!(asset.checked.lock().await.is_none());
+        let mut runtime = test_runtime(dir.path());
+        runtime.root.push("first");
+        std::fs::create_dir(&runtime.root).unwrap();
+        let tool = &runtime.assets[0];
+        let original = runtime.path(tool.name);
+        assert!(!runtime.verified(tool).await.unwrap());
+        std::fs::write(&original, b"complete").unwrap();
+        assert!(runtime.verified(tool).await.unwrap());
+        assert!(tool.checked.lock().await.is_some());
+        let meta = original.metadata().unwrap();
+
+        // Windows 上旧文件仍被锁定，用另一目录模拟同名替换。其他平台原地改写。
+        #[cfg(windows)]
+        {
+            runtime.root = dir.path().join("second");
+            std::fs::create_dir(&runtime.root).unwrap();
+        }
+        let path = runtime.path(tool.name);
+        let modified = meta.modified().unwrap();
+        let mut replacement = File::create(&path).unwrap();
+        replacement.write_all(b"tampered").unwrap();
+        replacement.set_modified(modified).unwrap();
+        drop(replacement);
+        assert_eq!(path.metadata().unwrap().len(), meta.len());
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        assert!(!runtime.verified(tool).await.unwrap());
+        assert!(tool.checked.lock().await.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_verified_executable_stays_readable_but_cannot_be_rewritten_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        let path = runtime.path("tool.exe");
+        std::fs::write(&path, b"complete").unwrap();
+        for _ in 0..2 {
+            runtime
+                .ensure("tool.exe", &CancellationToken::new(), quiet())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+            assert_eq!(
+                std::fs::write(&path, b"tampered")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+            assert_eq!(
+                std::fs::rename(&path, dir.path().join("old"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+        }
+        drop(runtime);
+        std::fs::write(path, b"tampered").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_busy_executable_is_neither_used_nor_downloaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(dir.path());
+        let path = runtime.path("tool.exe");
+        std::fs::write(&path, b"complete").unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        let cancel = CancellationToken::new();
+        let no_download: Progress = std::sync::Arc::new(|_, _, _| panic!("unexpected download"));
+        let result = runtime.ensure("tool.exe", &cancel, no_download).await;
+        assert_eq!(result.unwrap_err(), "组件校验失败");
+        drop(writer);
+        assert_eq!(
+            runtime.ensure("tool.exe", &cancel, quiet()).await.unwrap(),
+            path
+        );
     }
     fn digest_bytes(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
@@ -506,17 +656,7 @@ mod tests {
     #[tokio::test]
     async fn status_reuses_verification_while_an_installer_holds_the_gate() {
         let dir = tempfile::tempdir().unwrap();
-        let hash = Box::leak(digest_bytes(b"complete").into_boxed_str());
-        let mut runtime = Runtime::new(dir.path(), client());
-        runtime.root = dir.path().into();
-        runtime.assets = vec![asset(
-            "tool.exe",
-            String::new(),
-            hash,
-            hash,
-            Kind::Executable,
-            20,
-        )];
+        let runtime = test_runtime(dir.path());
         let _gate = runtime.assets[0].gate.lock().await;
         let status = || tokio::time::timeout(Duration::from_secs(2), runtime.status());
         assert_eq!(status().await.unwrap()["installed"], false);
