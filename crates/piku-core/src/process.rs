@@ -1,6 +1,11 @@
-use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncReadExt, BufReader},
+    io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
@@ -107,7 +112,7 @@ pub async fn run(
 ) -> Result<Vec<u8>, String> {
     let output = run_inner(exe, args, cancel, timeout, progress).await?;
     if !output.success {
-        let base = "解析或下载失败，请确认网页能访问该视频及账号权限";
+        let base = "下载组件执行失败";
         return Err(match failure_detail(&output.stderr) {
             Some(detail) => format!("{base}（{detail}）"),
             None => base.into(),
@@ -158,18 +163,97 @@ fn progress_line(line: &[u8]) -> Option<(&'static str, u64, u64)> {
 /// 从组件stderr中取出最能说明原因的一行，便于界面与日志排查。
 pub fn failure_detail(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<&str> = text
+    let lines = text
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let line = lines
-        .iter()
         .rev()
-        .find(|line| line.starts_with("ERROR:") || line.contains("Error") || line.contains("error"))
-        .or_else(|| lines.last())?;
-    let line: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
-    Some(line)
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let line = lines
+        .clone()
+        .find(|s| s.starts_with("ERROR:") || s.contains("Error") || s.contains("error"))
+        .or_else(|| lines.into_iter().next())?;
+    static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)https?://\S+|(?:cookie|authorization):\s*.*|(?:sessdata|auth_token)=\S+",
+        )
+        .unwrap()
+    });
+    let line = PRIVATE.replace_all(line, "…");
+    Some(line.chars().filter(|c| !c.is_control()).take(240).collect())
+}
+
+const MAX_METADATA: usize = 24 * 1024 * 1024;
+const LINE_LIMIT: usize = 64 * 1024;
+
+async fn read_stdout(
+    mut stream: impl AsyncRead + Unpin,
+    progress: Option<Progress>,
+) -> std::io::Result<Vec<u8>> {
+    let Some(report) = progress else {
+        let mut bytes = Vec::new();
+        (&mut stream)
+            .take(MAX_METADATA as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_METADATA {
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+            return Err(std::io::Error::other("组件输出过大"));
+        }
+        return Ok(bytes);
+    };
+    let emit = |line: &[u8]| {
+        if let Some((label, received, total)) = progress_line(line) {
+            report(label.into(), received, total);
+        }
+    };
+    let mut buffer = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let n = stream.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        for piece in buffer[..n].split_inclusive(|byte| *byte == b'\n') {
+            let complete = piece.ends_with(b"\n");
+            let body = piece.strip_suffix(b"\n").unwrap_or(piece);
+            oversized |= line.len() + body.len() > LINE_LIMIT;
+            if !oversized {
+                line.extend_from_slice(body);
+            }
+            if complete {
+                if !oversized {
+                    emit(&line);
+                }
+                line.clear();
+                oversized = false;
+            }
+        }
+    }
+    if !oversized && !line.is_empty() {
+        emit(&line);
+    }
+    Ok(Vec::new())
+}
+
+async fn read_stderr(mut stream: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    // 保留末尾信息，避免长日志把最后一行错误截掉。
+    let mut buffer = [0u8; 8192];
+    let mut bytes = Vec::new();
+    loop {
+        let n = stream.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+        if bytes.len() >= 2 * LINE_LIMIT {
+            bytes.drain(..bytes.len() - LINE_LIMIT);
+        }
+    }
+    if bytes.len() > LINE_LIMIT {
+        bytes.drain(..bytes.len() - LINE_LIMIT);
+    }
+    Ok(bytes)
 }
 struct Output {
     stdout: Vec<u8>,
@@ -195,75 +279,36 @@ async fn run_inner(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
-    let mut child = command
-        .spawn()
-        .map_err(|_| "下载组件无法启动，请检查组件与系统环境".to_owned())?;
+    let mut child = command.spawn().map_err(|_| "下载组件无法启动".to_owned())?;
     #[cfg(windows)]
     let job = match windows_job::Job::assign(child.id().unwrap_or(0)) {
         Ok(j) => j,
         Err(_) => {
             let _ = child.kill().await;
-            return Err("无法隔离下载组件进程，已停止本次任务".into());
+            return Err("无法启动独立下载进程".into());
         }
     };
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let output = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        let mut stream = BufReader::new(stdout);
-        let mut line = Vec::new();
-        let mut buffer = [0u8; 8192];
-        let mut overflow = false;
-        loop {
-            let n = stream.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            if let Some(callback) = &progress {
-                for byte in &buffer[..n] {
-                    if *byte == b'\n' {
-                        if let Some((label, received, total)) = progress_line(&line) {
-                            callback(label.into(), received, total);
-                        }
-                        line.clear();
-                    } else if line.len() < 64 * 1024 {
-                        line.push(*byte);
-                    }
-                }
-            } else if bytes.len() + n <= 24 * 1024 * 1024 {
-                bytes.extend_from_slice(&buffer[..n]);
-            } else {
-                overflow = true;
-            }
-        }
-        if overflow {
-            return Err(std::io::Error::other("组件输出过大"));
-        }
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let errors = tokio::spawn(async move {
-        let mut stream = BufReader::new(stderr);
-        let mut buffer = [0u8; 8192];
-        let mut bytes = Vec::new();
-        loop {
-            let n = stream.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            if bytes.len() < 64 * 1024 {
-                let keep = n.min(64 * 1024 - bytes.len());
-                bytes.extend_from_slice(&buffer[..keep]);
-            }
-        }
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let result = tokio::select! {_ = cancel.cancelled()=>{let _=child.kill().await;Err("下载已取消".to_owned())},_ = tokio::time::sleep(timeout)=>{let _=child.kill().await;Err("下载组件运行超时，请检查网络后重试".to_owned())},status=child.wait()=>status.map(|s|s.success()).map_err(|_|"无法取得组件退出状态".into())};
+    let output = tokio::spawn(read_stdout(stdout, progress));
+    let errors = tokio::spawn(read_stderr(stderr));
+    let result = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            Err("下载已取消".to_owned())
+        },
+        _ = tokio::time::sleep(timeout) => {
+            let _ = child.kill().await;
+            Err("下载组件运行超时".to_owned())
+        },
+        status = child.wait() => status.map(|s|s.success()).map_err(|_|"无法取得组件退出状态".into()),
+    };
     #[cfg(windows)]
     drop(job);
     let bytes = output
         .await
         .map_err(|_| "读取组件结果失败")?
-        .map_err(|_| "组件返回结果无效")?;
+        .map_err(|error| error.to_string())?;
     let errors = errors
         .await
         .map_err(|_| "读取组件状态失败")?
@@ -328,25 +373,31 @@ pub fn remote_protocols(input: &str) -> Option<&'static str> {
     }
 }
 fn probe_text(input: &str) -> serde_json::Value {
+    static SIZE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b([0-9]{2,5})x([0-9]{2,5})\b").unwrap());
+    static FPS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"([0-9.]+) fps\b").unwrap());
+    static CODEC: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"Video: ([A-Za-z0-9_]+)").unwrap());
     let line = input
         .lines()
         .find(|s| s.contains("Video:"))
         .unwrap_or_default();
-    let size = regex::Regex::new(r"\b(\d{2,5})x(\d{2,5})\b")
-        .unwrap()
-        .captures(line);
-    let fps = regex::Regex::new(r"([\d.]+) fps\b")
-        .unwrap()
+    let size = SIZE.captures(line);
+    let fps = FPS
         .captures(line)
         .and_then(|c| c[1].parse::<f64>().ok())
         .unwrap_or(0.0);
-    let codec = regex::Regex::new(r"Video: ([A-Za-z0-9_]+)")
-        .unwrap()
+    let codec = CODEC
         .captures(line)
         .map(|c| c[1].to_ascii_lowercase())
         .unwrap_or_default();
     if let Some(size) = size {
-        serde_json::json!({"width":size[1].parse::<u32>().unwrap_or(0),"height":size[2].parse::<u32>().unwrap_or(0),"fps":fps,"codec":codec})
+        serde_json::json!({
+            "width":size[1].parse::<u32>().unwrap_or(0),
+            "height":size[2].parse::<u32>().unwrap_or(0),
+            "fps":fps, "codec":codec
+        })
     } else {
         serde_json::Value::Null
     }
@@ -429,5 +480,37 @@ mod tests {
             "hevc"
         );
         assert!(super::probe_text("Audio: aac").is_null());
+    }
+
+    #[tokio::test]
+    async fn component_progress_handles_long_lines_and_missing_final_newline() {
+        let output = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let events = output.clone();
+        let progress: super::Progress =
+            std::sync::Arc::new(move |label, n, t| events.lock().push((label, n, t)));
+        let lines = format!(
+            "{}\n[Merger] merging\r\nPIKU_PROGRESS:{{\"downloaded_bytes\":2,\"total_bytes\":3}}",
+            "x".repeat(72000)
+        );
+        super::read_stdout(lines.as_bytes(), Some(progress))
+            .await
+            .unwrap();
+        assert_eq!(
+            *output.lock(),
+            vec![("正在处理音视频".into(), 0, 0), ("正在下载".into(), 2, 3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn stderr_retains_the_actual_failure_and_removes_request_details() {
+        let text = format!(
+            "{}\nERROR: 403 https://example.test/path?token=secret Cookie: name=value\n",
+            "x".repeat(200000)
+        );
+        let tail = super::read_stderr(text.as_bytes()).await.unwrap();
+        assert_eq!(tail.len(), super::LINE_LIMIT);
+        let detail = super::failure_detail(&tail).unwrap();
+        assert!(detail.contains("403"));
+        assert!(!detail.contains("secret") && !detail.contains("name=value"));
     }
 }

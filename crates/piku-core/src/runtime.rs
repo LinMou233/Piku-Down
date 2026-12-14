@@ -2,7 +2,6 @@ use crate::process::Progress;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -10,32 +9,40 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 const VERSION: &str = "2026.10.21";
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+enum Kind {
+    Executable,
+    Gzip,
+    Zip,
+}
+
 struct Asset {
+    gate: Mutex<()>,
+    // 下载锁与校验缓存分离，读取状态不必等待网络。
+    checked: Mutex<Option<Stamp>>,
     name: &'static str,
     url: String,
     hash: &'static str,
     raw: &'static str,
-    kind: &'static str,
+    kind: Kind,
     max: u64,
 }
 pub struct Runtime {
     root: PathBuf,
     client: reqwest::Client,
-    gate: Mutex<()>,
     assets: Vec<Asset>,
-    /// 已校验组件的大小与修改时间；未变化时不再重复计算上百MB的SHA256。
-    verified: parking_lot::Mutex<HashMap<&'static str, (u64, SystemTime)>>,
 }
 fn asset(
     name: &'static str,
     url: String,
     hash: &'static str,
     raw: &'static str,
-    kind: &'static str,
+    kind: Kind,
     max: u64,
 ) -> Asset {
     Asset {
+        gate: Mutex::new(()),
+        checked: Mutex::new(None),
         name,
         url,
         hash,
@@ -57,6 +64,47 @@ fn digest(path: &Path) -> std::io::Result<String> {
     }
     Ok(hex::encode(hash.finalize()))
 }
+type Stamp = (u64, SystemTime);
+
+fn extract_and_verify(
+    archive: PathBuf,
+    destination: PathBuf,
+    kind: Kind,
+    expected: &str,
+) -> Result<(PathBuf, Option<Stamp>), String> {
+    const LIMIT: u64 = 400 * 1024 * 1024;
+    let executable = match kind {
+        // 原生 EXE 已经写入同卷暂存目录，直接校验磁盘内容后移动。
+        Kind::Executable => archive,
+        Kind::Gzip | Kind::Zip => {
+            let input = std::fs::File::open(archive).map_err(|_| "组件暂存文件丢失")?;
+            let mut output = std::fs::File::create_new(&destination).map_err(|_| "无法解压组件")?;
+            if matches!(kind, Kind::Gzip) {
+                let mut decoder = flate2::read::GzDecoder::new(input).take(LIMIT);
+                std::io::copy(&mut decoder, &mut output).map_err(|_| "组件解压失败")?;
+            } else {
+                let mut zip = zip::ZipArchive::new(input).map_err(|_| "组件归档损坏")?;
+                let name = zip
+                    .file_names()
+                    .find(|name| name.ends_with("/bin/ffmpeg.exe"))
+                    .ok_or("组件归档缺少FFmpeg")?
+                    .to_owned();
+                let mut entry = zip.by_name(&name).map_err(|_| "组件归档损坏")?.take(LIMIT);
+                std::io::copy(&mut entry, &mut output).map_err(|_| "组件解压失败")?;
+            }
+            output.flush().map_err(|_| "组件保存失败")?;
+            destination
+        }
+    };
+    if digest(&executable).map_err(|_| "组件校验失败")? != expected {
+        return Err("组件 EXE 校验失败".into());
+    }
+    let stamp = std::fs::metadata(&executable)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    Ok((executable, stamp))
+}
+
 async fn request_asset(
     client: &reqwest::Client,
     url: &str,
@@ -101,7 +149,7 @@ impl Runtime {
                 format!("https://github.com/yt-dlp/yt-dlp/releases/download/{VERSION}/{yt_name}"),
                 yt_hash,
                 yt_hash,
-                "exe",
+                Kind::Executable,
                 100 * 1024 * 1024,
             ),
             asset(
@@ -109,28 +157,48 @@ impl Runtime {
                 format!("https://github.com/quickjs-ng/quickjs/releases/download/v0.17.0/{qjs}"),
                 qhash,
                 qhash,
-                "exe",
+                Kind::Executable,
                 8 * 1024 * 1024,
             ),
         ];
         if cfg!(target_arch = "x86") {
-            assets.push(asset("ffmpeg.exe","https://github.com/eugeneware/ffmpeg-static/releases/download/b4.4.1/win32-ia32.gz".into(),"6cbc74f5f1f4136bdbe2e6bb92e823ffb06ed786fdcbe899113789fd4c506403","f8547659a857a58fc43fb06a5a315d85b609f3e9d900d2bf083edff2072c7fa2","gz",40*1024*1024));
+            assets.push(asset(
+                "ffmpeg.exe",
+                "https://github.com/eugeneware/ffmpeg-static/releases/download/b4.4.1/win32-ia32.gz".into(),
+                "6cbc74f5f1f4136bdbe2e6bb92e823ffb06ed786fdcbe899113789fd4c506403",
+                "f8547659a857a58fc43fb06a5a315d85b609f3e9d900d2bf083edff2072c7fa2",
+                Kind::Gzip,
+                40 * 1024 * 1024,
+            ));
         } else if cfg!(target_arch = "aarch64") {
-            assets.push(asset("ffmpeg.exe","https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-winarm64-gpl-9.0.zip".into(),"6dcd0626f9f6d6c7323565e57410e9f37ed14a85946ec9ea9caff294ca32f5c0",include_str!("../arm64-ffmpeg.sha256").trim(),"zip",180*1024*1024));
+            assets.push(asset(
+                "ffmpeg.exe",
+                "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-winarm64-gpl-9.0.zip".into(),
+                "6dcd0626f9f6d6c7323565e57410e9f37ed14a85946ec9ea9caff294ca32f5c0",
+                include_str!("../arm64-ffmpeg.sha256").trim(),
+                Kind::Zip,
+                180 * 1024 * 1024,
+            ));
         } else {
-            assets.push(asset("ffmpeg.exe","https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz".into(),"8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77","04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00","gz",40*1024*1024));
+            assets.push(asset(
+                "ffmpeg.exe",
+                "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz".into(),
+                "8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77",
+                "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00",
+                Kind::Gzip,
+                40 * 1024 * 1024,
+            ));
         }
         Self {
             root: root
                 .join("download-tools/tauri-2026.11.01")
                 .join(std::env::consts::ARCH),
             client,
-            gate: Mutex::new(()),
             assets,
-            verified: parking_lot::Mutex::new(HashMap::new()),
         }
     }
     async fn verified(&self, asset: &Asset) -> bool {
+        let mut checked = asset.checked.lock().await;
         let path = self.path(asset.name);
         let stamp = tokio::fs::metadata(&path)
             .await
@@ -138,32 +206,28 @@ impl Runtime {
             .filter(|m| m.is_file())
             .and_then(|m| Some((m.len(), m.modified().ok()?)));
         let Some(stamp) = stamp else {
-            self.verified.lock().remove(asset.name);
+            *checked = None;
             return false;
         };
-        if self.verified.lock().get(asset.name) == Some(&stamp) {
+        if *checked == Some(stamp) {
             return true;
         }
         let hash = asset.raw;
         let ok = tokio::task::spawn_blocking(move || digest(&path).is_ok_and(|d| d == hash))
             .await
             .unwrap_or(false);
-        let mut cache = self.verified.lock();
-        if ok {
-            cache.insert(asset.name, stamp);
-        } else {
-            cache.remove(asset.name);
-        }
+        *checked = ok.then_some(stamp);
         ok
     }
     pub fn path(&self, key: &str) -> PathBuf {
         self.root.join(key)
     }
     pub async fn status(&self) -> serde_json::Value {
-        let mut installed = true;
-        for a in &self.assets {
-            installed &= self.verified(a).await;
-        }
+        let installed =
+            futures_util::future::join_all(self.assets.iter().map(|a| self.verified(a)))
+                .await
+                .into_iter()
+                .all(|ok| ok);
         serde_json::json!({"supported":true,"installed":installed,"version":VERSION,"reason":"","architecture":std::env::consts::ARCH})
     }
     pub async fn ensure(
@@ -172,15 +236,22 @@ impl Runtime {
         cancel: &CancellationToken,
         progress: Progress,
     ) -> Result<PathBuf, String> {
-        let _guard = tokio::select! {g=self.gate.lock()=>g,_=cancel.cancelled()=>return Err("下载已取消".into())};
         let a = self
             .assets
             .iter()
             .find(|a| a.name == key)
-            .ok_or("未知下载组件")?
-            .clone();
+            .ok_or("未知下载组件")?;
+        // 相同组件只下载一次，准备新组件时不阻塞其他已就绪的工具。
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("下载已取消".into()),
+            guard = a.gate.lock() => guard,
+        };
         let target = self.path(key);
-        if self.verified(&a).await {
+        if self.verified(a).await {
+            if cancel.is_cancelled() {
+                return Err("下载已取消".into());
+            }
             return Ok(target);
         }
         tokio::fs::create_dir_all(&self.root)
@@ -191,7 +262,7 @@ impl Runtime {
             .tempdir_in(&self.root)
             .map_err(|_| "无法创建组件暂存目录")?;
         let archive = temp.path().join("download");
-        progress(format!("正在准备{}（首次使用）", a.name), 0, 0);
+        progress(format!("正在准备{}", a.name), 0, 0);
         let response = request_asset(&self.client, &a.url, cancel, Duration::from_secs(25)).await?;
         if !response.status().is_success() {
             return Err(format!(
@@ -200,18 +271,27 @@ impl Runtime {
             ));
         }
         let total = response.content_length().unwrap_or(0);
+        if total > a.max {
+            return Err("下载组件大小异常".into());
+        }
         let mut stream = response.bytes_stream();
-        let mut file = tokio::fs::OpenOptions::new()
+        let output = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&archive)
             .await
             .map_err(|_| "无法保存下载组件")?;
+        let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, output);
         let mut hash = Sha256::new();
         let mut received = 0;
         let mut last = std::time::Instant::now();
         loop {
-            let chunk = tokio::select! {value=tokio::time::timeout(Duration::from_secs(25),stream.next())=>value.map_err(|_|"下载组件无数据超时")?,_=cancel.cancelled()=>return Err("下载已取消".into())};
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("下载已取消".into()),
+                value = tokio::time::timeout(Duration::from_secs(25),stream.next()) =>
+                    value.map_err(|_|"下载组件无数据超时")?,
+            };
             let Some(chunk) = chunk else {
                 break;
             };
@@ -232,59 +312,26 @@ impl Runtime {
         file.flush().await.map_err(|_| "组件保存失败")?;
         drop(file);
         if hex::encode(hash.finalize()) != a.hash {
-            return Err("下载组件SHA256校验失败，未执行该文件".into());
+            return Err("下载组件 SHA256 校验失败".into());
         }
         if cancel.is_cancelled() {
             return Err("下载已取消".into());
         }
         let extracted = temp.path().join("verified.exe");
-        let extract_path = extracted.clone();
         let kind = a.kind;
         let expected = a.raw;
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let mut output = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&extract_path)
-                .map_err(|_| "无法解压组件")?;
-            if kind == "gz" {
-                let input = std::fs::File::open(&archive).map_err(|_| "组件暂存文件丢失")?;
-                let mut decoder = flate2::read::GzDecoder::new(input).take(400 * 1024 * 1024);
-                std::io::copy(&mut decoder, &mut output).map_err(|_| "组件解压失败")?;
-            } else if kind == "zip" {
-                let mut archive = zip::ZipArchive::new(
-                    std::fs::File::open(&archive).map_err(|_| "组件暂存文件丢失")?,
-                )
-                .map_err(|_| "组件归档损坏")?;
-                let name = archive
-                    .file_names()
-                    .find(|p| p.ends_with("/bin/ffmpeg.exe"))
-                    .ok_or("组件归档缺少FFmpeg")?
-                    .to_owned();
-                let mut entry = archive
-                    .by_name(&name)
-                    .map_err(|_| "组件归档损坏")?
-                    .take(400 * 1024 * 1024);
-                std::io::copy(&mut entry, &mut output).map_err(|_| "组件解压失败")?;
-            } else {
-                let mut input = std::fs::File::open(&archive).map_err(|_| "组件暂存文件丢失")?;
-                std::io::copy(&mut input, &mut output).map_err(|_| "组件保存失败")?;
-            }
-            output.flush().map_err(|_| "组件保存失败")?;
-            drop(output);
-            if digest(&extract_path).map_err(|_| "组件校验失败")? != expected {
-                return Err("组件EXE校验失败".into());
-            }
-            Ok(())
+        let (executable, stamp) = tokio::task::spawn_blocking(move || {
+            extract_and_verify(archive, extracted, kind, expected)
         })
         .await
         .map_err(|_| "组件解压失败")??;
         if cancel.is_cancelled() {
             return Err("下载已取消".into());
         }
-        tokio::fs::rename(extracted, &target)
+        tokio::fs::rename(executable, &target)
             .await
-            .map_err(|_| "无法更新下载组件，请检查占用情况")?;
+            .map_err(|_| "无法更新下载组件")?;
+        *a.checked.lock().await = stamp;
         temp.close().map_err(|_| "组件已保存，但暂存清理失败")?;
         Ok(target)
     }
@@ -333,14 +380,14 @@ mod tests {
         let mut runtime = Runtime::new(dir.path(), client());
         runtime.root = dir.path().to_owned();
         let hash: &'static str = Box::leak(digest_bytes(b"complete").into_boxed_str());
-        let asset = asset("tool.exe", String::new(), hash, hash, "exe", 1);
+        let asset = asset("tool.exe", String::new(), hash, hash, Kind::Executable, 1);
         assert!(!runtime.verified(&asset).await);
         std::fs::write(dir.path().join("tool.exe"), b"complete").unwrap();
         assert!(runtime.verified(&asset).await);
-        assert!(runtime.verified.lock().contains_key("tool.exe"));
+        assert!(asset.checked.lock().await.is_some());
         std::fs::write(dir.path().join("tool.exe"), b"tampered!").unwrap();
         assert!(!runtime.verified(&asset).await);
-        assert!(!runtime.verified.lock().contains_key("tool.exe"));
+        assert!(asset.checked.lock().await.is_none());
     }
     fn digest_bytes(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
@@ -393,6 +440,110 @@ mod tests {
         .unwrap();
         assert!(response.status().is_success());
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"complete");
+        server.await.unwrap();
+    }
+
+    fn quiet() -> Progress {
+        std::sync::Arc::new(|_, _, _| {})
+    }
+
+    #[tokio::test]
+    async fn a_slow_component_does_not_block_a_different_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, ready, server) = server(false).await;
+        let hash = Box::leak(digest_bytes(b"complete").into_boxed_str());
+        let mut runtime = Runtime::new(dir.path(), client());
+        runtime.root = dir.path().to_owned();
+        runtime.assets = vec![
+            asset("slow", url, hash, hash, Kind::Executable, 20),
+            asset("ready", String::new(), hash, hash, Kind::Executable, 20),
+        ];
+        std::fs::write(runtime.path("ready"), b"complete").unwrap();
+        let cancel = CancellationToken::new();
+        let slow = runtime.ensure("slow", &cancel, quiet());
+        tokio::pin!(slow);
+        tokio::select! {
+            r = &mut slow => panic!("unexpected result {r:?}"),
+            r = ready => r.unwrap(),
+        }
+        let ready = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.ensure("ready", &cancel, quiet()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready.unwrap(), runtime.path("ready"));
+        cancel.cancel();
+        assert_eq!(slow.await.unwrap_err(), "下载已取消");
+        assert_eq!(
+            runtime.ensure("ready", &cancel, quiet()).await.unwrap_err(),
+            "下载已取消"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_install_once_and_reuse_the_verified_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, _ready, server) = server(true).await;
+        let hash = Box::leak(digest_bytes(b"complete").into_boxed_str());
+        let mut runtime = Runtime::new(dir.path(), client());
+        runtime.assets = vec![asset("tool.exe", url, hash, hash, Kind::Executable, 20)];
+        let cancel = CancellationToken::new();
+        let (a, b) = tokio::join!(
+            runtime.ensure("tool.exe", &cancel, quiet()),
+            runtime.ensure("tool.exe", &cancel, quiet())
+        );
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert!(runtime.assets[0].checked.lock().await.is_some());
+        assert_eq!(
+            std::fs::read(runtime.path("tool.exe")).unwrap(),
+            b"complete"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_reuses_verification_while_an_installer_holds_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = Box::leak(digest_bytes(b"complete").into_boxed_str());
+        let mut runtime = Runtime::new(dir.path(), client());
+        runtime.root = dir.path().into();
+        runtime.assets = vec![asset(
+            "tool.exe",
+            String::new(),
+            hash,
+            hash,
+            Kind::Executable,
+            20,
+        )];
+        let _gate = runtime.assets[0].gate.lock().await;
+        let status = || tokio::time::timeout(Duration::from_secs(2), runtime.status());
+        assert_eq!(status().await.unwrap()["installed"], false);
+        std::fs::write(runtime.path("tool.exe"), b"complete").unwrap();
+        let (first, second) = tokio::join!(status(), status());
+        assert_eq!(first.unwrap()["installed"], true);
+        assert_eq!(second.unwrap()["installed"], true);
+        std::fs::write(runtime.path("tool.exe"), b"broken").unwrap();
+        assert_eq!(status().await.unwrap()["installed"], false);
+    }
+
+    #[tokio::test]
+    async fn hash_mismatch_never_overwrites_the_previous_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, _ready, server) = server(true).await;
+        let mut runtime = Runtime::new(dir.path(), client());
+        runtime.root = dir.path().into();
+        runtime.assets = vec![asset("tool.exe", url, "bad", "bad", Kind::Executable, 20)];
+        std::fs::write(runtime.path("tool.exe"), b"previous").unwrap();
+        let result = runtime
+            .ensure("tool.exe", &CancellationToken::new(), quiet())
+            .await;
+        assert!(result.unwrap_err().contains("SHA256"));
+        assert_eq!(
+            std::fs::read(runtime.path("tool.exe")).unwrap(),
+            b"previous"
+        );
         server.await.unwrap();
     }
 }

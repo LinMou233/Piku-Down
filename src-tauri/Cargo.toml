@@ -1,13 +1,12 @@
 [package]
 name = "piku-down"
-version = "1.7.2"
+version = "1.7.3"
 edition = "2021"
 license = "MIT"
-[lib]
-name = "piku_desktop"
-crate-type = ["rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
 [dependencies]
 piku-core = { path = "../crates/piku-core" }
 tauri = { version = "2", features = [] }

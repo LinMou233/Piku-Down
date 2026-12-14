@@ -1,6 +1,6 @@
 {
   "name": "piku-down-tauri",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "private": true,
   "description": "Piku Down Tauri2＋Rust迁移版",
   "license": "MIT",
@@ -12,6 +12,7 @@
     "build:arm64": "tauri build --target aarch64-pc-windows-msvc",
     "build:all": "pnpm build:x64 && pnpm build:x86 && pnpm build:arm64",
     "test": "cargo test -p piku-core && node --test test/*.test.js",
+    "bench": "cargo run --release -p piku-core --example bench && node scripts/bench-batch.cjs",
     "test:ui": "node --test test/*.test.js",
     "tauri": "tauri"
   },
