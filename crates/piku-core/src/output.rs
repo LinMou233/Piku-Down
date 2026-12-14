@@ -267,7 +267,7 @@ fn publish_inner(
     };
     result.and(cleanup)
 }
-// 最后再删标记。若文件仍被占用，下次启动可以继续清理。
+
 fn remove_stage(path: &Path) -> io::Result<()> {
     if !is_stage(path) {
         return match path.try_exists() {
@@ -278,27 +278,51 @@ fn remove_stage(path: &Path) -> io::Result<()> {
             )),
         };
     }
+    check_stage_entries(path)?;
+    remove_verified_stage(path)
+}
+
+fn check_stage_entries(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let (_dir, probe) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const DELETE: u32 = 0x0001_0000;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        // 预检期间不共享删除权限，防止目录被改名或替换。
+        let dir = fs::File::options()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .custom_flags(flags)
+            .open(path)?;
+        if !ordinary(&dir.metadata()?) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "暂存目录是链接"));
+        }
+        let mut probe = fs::File::options();
+        probe.access_mode(DELETE).custom_flags(flags);
+        (dir, probe)
+    };
+
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        if entry.file_name() == OWNER_FILE {
-            continue;
-        }
-        let file = entry.path();
-        let meta = fs::symlink_metadata(&file)?;
-        if !ordinary(&meta) {
+        if !ordinary(&entry.metadata()?) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "暂存目录包含链接",
             ));
         }
-        if meta.is_dir() {
-            fs::remove_dir_all(file)?;
-        } else {
-            fs::remove_file(file)?;
-        }
+        // 仅探测删除权限。已有文件被占用时，保留标记供下次清理。
+        #[cfg(windows)]
+        probe.open(entry.path())?;
     }
-    fs::remove_file(path.join(OWNER_FILE))?;
-    fs::remove_dir(path)
+    Ok(())
+}
+
+fn remove_verified_stage(path: &Path) -> io::Result<()> {
+    // 整棵目录交给标准库删除，根目录被换成联接时也不会跟随。
+    // 标记不保证最后删除，中途失败时不能沿可能已被替换的路径补写。
+    fs::remove_dir_all(path)
 }
 
 /// 正式文件一经发布即属于用户，取消和收尾只清理本任务的暂存目录。
@@ -382,6 +406,75 @@ pub fn cleanup_stale(folder: &Path, max_age: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) {
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replacing_a_verified_stage_with_a_link_preserves_the_target() {
+        let dir = test_dir();
+        let stage = task_directory(dir.path()).unwrap().keep();
+        let user = dir.path().join("user files");
+        fs::create_dir(&user).unwrap();
+        fs::write(user.join("video.mp4"), b"user data").unwrap();
+        let marker = stage.file_name().unwrap().as_encoded_bytes();
+        fs::write(user.join(OWNER_FILE), marker).unwrap();
+
+        assert!(is_stage(&stage));
+        check_stage_entries(&stage).unwrap();
+        fs::rename(&stage, dir.path().join("original")).unwrap();
+        link_directory(&user, &stage);
+        assert_eq!(fs::read(stage.join("video.mp4")).unwrap(), b"user data");
+        assert_eq!(
+            remove_stage(&stage).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            check_stage_entries(&stage).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(cleanup_stale(dir.path(), Duration::ZERO), 0);
+
+        // 模拟检查完成后、实际删除前被换成链接。
+        remove_verified_stage(&stage).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&stage).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(user.join("video.mp4")).unwrap(), b"user data");
+        assert_eq!(fs::read(user.join(OWNER_FILE)).unwrap(), marker);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn cleanup_rejects_a_link_inside_the_stage_without_removing_the_marker() {
+        let dir = test_dir();
+        let stage = task_directory(dir.path()).unwrap().keep();
+        let user = dir.path().join("user");
+        fs::create_dir(&user).unwrap();
+        fs::write(user.join("video.mp4"), b"user data").unwrap();
+        link_directory(&user, &stage.join("link"));
+        let result = cleanup_temp(dir.path(), Some(stage.clone())).await;
+        assert_eq!(result.unwrap_err(), "暂存目录包含链接");
+        assert!(is_stage(&stage));
+        assert_eq!(fs::read(user.join("video.mp4")).unwrap(), b"user data");
+    }
+
     #[test]
     fn stale_cleanup_only_removes_old_task_directories() {
         let d = test_dir();
