@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "piku-core"
-version = "1.7.3"
+version = "1.7.4"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "piku-down"
-version = "1.7.3"
+version = "1.7.4"
 dependencies = [
  "piku-core",
  "serde_json",
