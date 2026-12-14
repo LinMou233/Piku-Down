@@ -19,32 +19,31 @@ pub fn theme_color(settings: &Value) -> tauri::window::Color {
         "color"
     };
     let fallback = if key == "darkColor" {
-        (0x17, 0x1a, 0x24)
+        0x171a24
     } else {
-        (0xe7, 0xeb, 0xf2)
+        0xe7ebf2
     };
-    let (r, g, b) = settings[key]
+    let [_, r, g, b] = settings[key]
         .as_str()
         .and_then(|s| s.strip_prefix('#'))
-        .filter(|s| s.len() == 6)
-        .and_then(|s| {
-            Some((
-                u8::from_str_radix(&s[0..2], 16).ok()?,
-                u8::from_str_radix(&s[2..4], 16).ok()?,
-                u8::from_str_radix(&s[4..6], 16).ok()?,
-            ))
-        })
-        .unwrap_or(fallback);
+        .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .unwrap_or(fallback)
+        .to_be_bytes();
     tauri::window::Color(r, g, b, 255)
 }
 pub fn local_navigation(url: &tauri::Url) -> bool {
-    url.scheme() == "tauri" || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
+    url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            (url.scheme(), url.host_str()),
+            ("tauri", Some("localhost")) | ("http", Some("tauri.localhost"))
+        )
 }
 /// 窗口只能导航到应用自身页面。开发模式下页面来自devUrl（未设置devUrl时，
 /// tauri dev会用内置服务器，例如http://127.0.0.1:1430），只额外放行这个来源。
-pub fn navigation_guard(
-    app: &tauri::AppHandle,
-) -> impl Fn(&tauri::Url) -> bool + Send + 'static {
+pub fn navigation_guard(app: &tauri::AppHandle) -> impl Fn(&tauri::Url) -> bool + Send + 'static {
     let dev = if tauri::is_dev() {
         app.config().build.dev_url.as_ref().map(|url| url.origin())
     } else {
@@ -166,5 +165,46 @@ impl DesktopHost for TauriHost {
         }
         .map_err(|_| "窗口操作失败")?;
         Ok(json!({"maximized":window.is_maximized().unwrap_or(false)}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_navigation_allows_only_the_application_origin() {
+        for url in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/login.html",
+        ] {
+            assert!(local_navigation(&tauri::Url::parse(url).unwrap()));
+        }
+        for url in [
+            "tauri://other/index.html",
+            "http://tauri.localhost:8080/",
+            "https://example.test/",
+            "http://other@tauri.localhost/",
+            "file:///index.html",
+        ] {
+            assert!(!local_navigation(&tauri::Url::parse(url).unwrap()));
+        }
+    }
+
+    #[test]
+    fn window_color_handles_invalid_utf8_boundaries_and_both_themes() {
+        let rgb = |value: Value| {
+            let tauri::window::Color(r, g, b, a) = theme_color(&value);
+            (r, g, b, a)
+        };
+        assert_eq!(
+            rgb(json!({"theme":"light","color":"#Aa00Bb"})),
+            (170, 0, 187, 255)
+        );
+        assert_eq!(
+            rgb(json!({"theme":"dark", "darkColor":"#哈哈"})),
+            (23, 26, 36, 255)
+        );
+        assert_eq!(rgb(json!({})), (231, 235, 242, 255));
     }
 }

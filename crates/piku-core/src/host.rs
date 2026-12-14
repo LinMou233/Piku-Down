@@ -6,26 +6,9 @@ pub enum WindowRole {
     Main,
     Login,
 }
-/// 窗口、对话框与事件的适配接口。业务数据由核心管理。
+/// 事件由宿主接收。桌面宿主另行实现窗口和文件选择器。
 pub trait DesktopHost: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
-    fn video_dir(&self) -> Option<PathBuf>;
-    fn pick_path(
-        &self,
-        directory: bool,
-        title: &str,
-        extensions: &[&str],
-    ) -> HostFuture<Result<Option<PathBuf>, String>>;
-    fn open_login(&self) -> Result<(), String>;
-    fn close_login(&self) -> Result<(), String>;
-    fn window_state(&self, role: WindowRole) -> Result<Value, String>;
-    fn window_action(&self, role: WindowRole, action: &str) -> Result<Value, String>;
-}
-/// 供核心测试与命令行工具使用，不创建窗口。
-#[derive(Default)]
-pub struct HeadlessHost;
-impl DesktopHost for HeadlessHost {
-    fn emit(&self, _: &str, _: Value) {}
     fn video_dir(&self) -> Option<PathBuf> {
         None
     }
@@ -49,4 +32,11 @@ impl DesktopHost for HeadlessHost {
     fn window_action(&self, _: WindowRole, _: &str) -> Result<Value, String> {
         Err("无界面模式没有窗口".into())
     }
+}
+
+/// 供核心测试与命令行工具使用，不创建窗口。
+#[derive(Default)]
+pub struct HeadlessHost;
+impl DesktopHost for HeadlessHost {
+    fn emit(&self, _: &str, _: Value) {}
 }

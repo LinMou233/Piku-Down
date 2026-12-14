@@ -6,6 +6,51 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const OWNER_FILE: &str = ".piku-temp";
+const TASK_PREFIX: &str = ".bilidown-";
+const OUTPUT_PREFIX: &str = ".bilidown-output-";
+
+/// 只有由本程序创建、标记与目录名相符的暂存目录才参与自动清理。
+fn stage_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?;
+    let name = dir.path().file_name().unwrap().to_string_lossy();
+    let mut marker = fs::File::create_new(dir.path().join(OWNER_FILE))?;
+    marker.write_all(name.as_bytes())?;
+    Ok(dir)
+}
+
+pub(crate) fn task_directory(folder: &Path) -> io::Result<tempfile::TempDir> {
+    stage_in(folder, TASK_PREFIX)
+}
+
+fn ordinary(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.is_symlink()
+    }
+}
+
+fn is_stage(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !name.starts_with(TASK_PREFIX)
+        || !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && ordinary(&m))
+    {
+        return false;
+    }
+    let marker = path.join(OWNER_FILE);
+    fs::symlink_metadata(&marker)
+        .is_ok_and(|m| m.is_file() && ordinary(&m) && m.len() == name.len() as u64)
+        && fs::read(marker).is_ok_and(|bytes| bytes == name.as_bytes())
+}
+
 fn aborted(cancel: &CancellationToken) -> io::Result<()> {
     if cancel.is_cancelled() {
         Err(io::Error::new(io::ErrorKind::Interrupted, "下载已取消"))
@@ -190,13 +235,10 @@ fn publish_inner(
                 }
             }
             aborted(cancel)?;
-            let directory = tempfile::Builder::new()
-                .prefix(".bilidown-output-")
-                .tempdir_in(
-                    target
-                        .parent()
-                        .ok_or_else(|| io::Error::other("无效输出目录"))?,
-                )?;
+            let parent = target
+                .parent()
+                .ok_or_else(|| io::Error::other("无效输出目录"))?;
+            let directory = stage_in(parent, OUTPUT_PREFIX)?;
             let staged = directory.path().join("output");
             stage = Some(directory);
             copy(src, &staged, cancel)?;
@@ -211,7 +253,7 @@ fn publish_inner(
                 }
             }
         }
-        // 先登记所有权，发布后取消才能准确清理本任务文件。
+        // 发布后即使收到取消请求，也要保留正式文件。
         if let Some(created) = on_created.take() {
             created();
         }
@@ -219,58 +261,71 @@ fn publish_inner(
         fs::remove_file(src)
     })();
     let cleanup = if let Some(stage) = stage {
-        stage.close()
+        remove_stage(&stage.keep())
     } else {
         Ok(())
     };
     result.and(cleanup)
 }
-pub async fn cleanup_owned(
-    folder: &Path,
-    temp: Option<PathBuf>,
-    owned: Option<PathBuf>,
-    cancelled: bool,
-) -> Result<(), String> {
-    let mut errors = false;
-    if let Some(temp) = temp {
-        if temp.parent() != Some(folder)
-            || !temp
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .starts_with(".bilidown-")
-        {
-            return Err("拒绝清理任务范围之外的目录".into());
-        }
-        for attempt in 0..4 {
-            match tokio::fs::remove_dir_all(&temp).await {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(_) if attempt < 3 => {
-                    tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt + 1))).await
-                }
-                Err(_) => errors = true,
-            }
-        }
+// 最后再删标记。若文件仍被占用，下次启动可以继续清理。
+fn remove_stage(path: &Path) -> io::Result<()> {
+    if !is_stage(path) {
+        return match path.try_exists() {
+            Ok(false) => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "暂存目录标记不匹配",
+            )),
+        };
     }
-    if cancelled {
-        if let Some(target) = owned {
-            if target.parent() != Some(folder) {
-                return Err("拒绝清理任务范围之外的文件".into());
-            }
-            if let Err(e) = tokio::fs::remove_file(target).await {
-                if e.kind() != io::ErrorKind::NotFound {
-                    errors = true;
-                }
-            }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_name() == OWNER_FILE {
+            continue;
+        }
+        let file = entry.path();
+        let meta = fs::symlink_metadata(&file)?;
+        if !ordinary(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "暂存目录包含链接",
+            ));
+        }
+        if meta.is_dir() {
+            fs::remove_dir_all(file)?;
+        } else {
+            fs::remove_file(file)?;
         }
     }
-    if errors {
-        Err("当前任务文件清理失败，请检查文件是否被占用".into())
-    } else {
-        Ok(())
-    }
+    fs::remove_file(path.join(OWNER_FILE))?;
+    fs::remove_dir(path)
 }
+
+/// 正式文件一经发布即属于用户，取消和收尾只清理本任务的暂存目录。
+pub async fn cleanup_temp(folder: &Path, temp: Option<PathBuf>) -> Result<(), String> {
+    let Some(temp) = temp else {
+        return Ok(());
+    };
+    if temp.parent() != Some(folder) {
+        return Err("暂存目录不匹配".into());
+    }
+    for attempt in 0..4 {
+        let path = temp.clone();
+        let result = tokio::task::spawn_blocking(move || remove_stage(&path))
+            .await
+            .map_err(|_| "无法读取暂存目录")?;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e.to_string()),
+            Err(_) if attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
+            }
+            Err(_) => return Err("暂存文件仍被占用".into()),
+        }
+    }
+    unreachable!()
+}
+
 fn fresh(path: &Path, max_age: Duration, depth: usize, budget: &mut usize) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return true;
@@ -280,16 +335,22 @@ fn fresh(path: &Path, max_age: Duration, depth: usize, budget: &mut usize) -> bo
         .ok()
         .and_then(|time| SystemTime::now().duration_since(time).ok())
         .is_none_or(|age| age < max_age);
-    if recent {
+    if recent || !ordinary(&meta) {
         return true;
     }
-    if !meta.is_dir() || depth == 0 {
+    if !meta.is_dir() {
         return false;
+    }
+    if depth == 0 {
+        return true;
     }
     let Ok(entries) = fs::read_dir(path) else {
         return true;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
         if *budget == 0 {
             return true;
         }
@@ -300,28 +361,19 @@ fn fresh(path: &Path, max_age: Duration, depth: usize, budget: &mut usize) -> bo
     }
     false
 }
-/// 清理异常退出后残留的任务暂存目录。只处理folder下直接以.bilidown-开头、
-/// 本身不是链接、且目录与其中内容都超过max_age未修改的目录，返回删除数量。
+/// 启动时清理已标记、整棵目录树都超过指定时长的暂存目录。
 pub fn cleanup_stale(folder: &Path, max_age: Duration) -> usize {
     let Ok(entries) = fs::read_dir(folder) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".bilidown-")
-        {
-            continue;
-        }
         let path = entry.path();
-        let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
         let mut budget = 2000;
-        if !is_dir || fresh(&path, max_age, 4, &mut budget) {
+        if !is_stage(&path) || fresh(&path, max_age, 4, &mut budget) {
             continue;
         }
-        if fs::remove_dir_all(&path).is_ok() {
+        if remove_stage(&path).is_ok() {
             removed += 1;
         }
     }
@@ -333,8 +385,10 @@ mod tests {
     #[test]
     fn stale_cleanup_only_removes_old_task_directories() {
         let d = test_dir();
-        let stale = d.path().join(".bilidown-old");
-        fs::create_dir(&stale).unwrap();
+        let stale = task_directory(d.path()).unwrap().keep();
+        let user = d.path().join(".bilidown-archive");
+        fs::create_dir(&user).unwrap();
+        fs::write(user.join("video.mp4"), b"user data").unwrap();
         fs::write(stale.join("video"), b"partial").unwrap();
         fs::create_dir(d.path().join("keep-me")).unwrap();
         fs::write(d.path().join(".bilidown-file"), b"not a directory").unwrap();
@@ -342,9 +396,29 @@ mod tests {
         assert!(stale.exists());
         assert_eq!(cleanup_stale(d.path(), Duration::ZERO), 1);
         assert!(!stale.exists());
+        assert_eq!(fs::read(user.join("video.mp4")).unwrap(), b"user data");
         assert!(d.path().join("keep-me").exists());
         assert!(d.path().join(".bilidown-file").exists());
     }
+    #[cfg(windows)]
+    #[test]
+    fn locked_partial_file_preserves_the_marker_for_the_next_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir();
+        let temp = task_directory(dir.path()).unwrap().keep();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(temp.join("video"))
+            .unwrap();
+        assert!(remove_stage(&temp).is_err());
+        assert!(is_stage(&temp));
+        drop(file);
+        assert_eq!(cleanup_stale(dir.path(), Duration::ZERO), 1);
+        assert!(!temp.exists());
+    }
+
     #[test]
     fn rename_fallback_is_limited_to_link_support_errors() {
         assert!(!rename_instead_of_copy(&io::Error::from_raw_os_error(17)));
@@ -521,11 +595,36 @@ mod tests {
     async fn cleanup_refuses_other_task_paths() {
         let d = test_dir();
         let other = test_dir();
-        assert!(
-            cleanup_owned(d.path(), Some(other.path().to_owned()), None, true)
-                .await
-                .is_err()
-        );
+        assert!(cleanup_temp(d.path(), Some(other.path().to_owned()))
+            .await
+            .is_err());
         assert!(other.path().exists());
+    }
+
+    #[test]
+    fn stale_cleanup_keeps_renamed_and_uninspected_directories() {
+        let d = test_dir();
+        let renamed = d.path().join(".bilidown-renamed");
+        let stale = task_directory(d.path()).unwrap().keep();
+        fs::rename(stale, &renamed).unwrap();
+        let deep = task_directory(d.path()).unwrap().keep();
+        fs::create_dir_all(deep.join("1/2/3/4/5")).unwrap();
+        let staging = stage_in(d.path(), OUTPUT_PREFIX).unwrap().keep();
+        assert_eq!(cleanup_stale(d.path(), Duration::ZERO), 1);
+        assert!(!staging.exists());
+        assert!(renamed.exists());
+        assert!(deep.exists());
+    }
+    #[tokio::test]
+    async fn cleanup_temp_requires_the_matching_ownership_marker() {
+        let d = test_dir();
+        let user = d.path().join(".bilidown-keep");
+        fs::create_dir(&user).unwrap();
+        assert!(cleanup_temp(d.path(), Some(user.clone())).await.is_err());
+        assert!(user.is_dir());
+        let temp = task_directory(d.path()).unwrap().keep();
+        cleanup_temp(d.path(), Some(temp.clone())).await.unwrap();
+        assert!(!temp.exists());
+        cleanup_temp(d.path(), Some(temp)).await.unwrap();
     }
 }

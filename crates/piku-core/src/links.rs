@@ -1,5 +1,23 @@
 use regex::Regex;
+use std::sync::LazyLock;
 use url::Url;
+
+static X_STATUS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^/(?:[^/]+/status|i/web/status)/([0-9]+)(?:/video/[0-9]+)?/?$").unwrap()
+});
+static BILI_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)(?:^|/)(BV[0-9A-Za-z]{10}|av[0-9]+)(?:$|[/?#\s])").unwrap()
+});
+static DEVICE_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)").unwrap());
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 #[derive(Clone, Debug)]
 pub struct Source {
     pub platform: String,
@@ -19,7 +37,7 @@ pub fn source(input: &str) -> Result<Source, String> {
         {
             return Err("请使用完整的HTTPS视频链接".into());
         }
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let host = url.host_str().unwrap_or_default();
         if [
             "x.com",
             "www.x.com",
@@ -28,11 +46,9 @@ pub fn source(input: &str) -> Result<Source, String> {
             "www.twitter.com",
             "mobile.twitter.com",
         ]
-        .contains(&host.as_str())
+        .contains(&host)
         {
-            let re =
-                Regex::new(r"^/(?:[^/]+/status|i/web/status)/(\d+)(?:/video/\d+)?/?$").unwrap();
-            let id = re
+            let id = X_STATUS
                 .captures(url.path())
                 .and_then(|x| x.get(1))
                 .ok_or("请粘贴X帖子的链接")?;
@@ -51,24 +67,23 @@ pub fn source(input: &str) -> Result<Source, String> {
             "youtu.be",
             "www.youtu.be",
         ]
-        .contains(&host.as_str())
+        .contains(&host)
         {
             let id = if host.ends_with("youtu.be") {
-                url.path().trim_start_matches('/').to_owned()
+                url.path().trim_matches('/').into()
             } else if url.path() == "/watch" {
                 url.query_pairs()
                     .find(|(k, _)| k == "v")
-                    .map(|(_, v)| v.into_owned())
+                    .map(|(_, v)| v)
                     .unwrap_or_default()
             } else {
-                let p: Vec<_> = url.path().split('/').collect();
-                if p.len() >= 3 && ["shorts", "embed", "live"].contains(&p[1]) {
-                    p[2].into()
-                } else {
-                    String::new()
+                let mut parts = url.path().trim_start_matches('/').split('/');
+                match (parts.next(), parts.next()) {
+                    (Some("shorts" | "embed" | "live"), Some(id)) => id.into(),
+                    _ => return Err("请粘贴单个YouTube视频或Shorts链接".into()),
                 }
             };
-            if !Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap().is_match(&id) {
+            if id.len() != 11 || !valid_id(&id) {
                 return Err("请粘贴单个YouTube视频或Shorts链接".into());
             }
             let normalized = format!("https://www.youtube.com/watch?v={id}");
@@ -79,7 +94,8 @@ pub fn source(input: &str) -> Result<Source, String> {
             });
         }
         if host == "b23.tv" {
-            if !Regex::new(r"^/[\w-]+/?$").unwrap().is_match(url.path()) {
+            let slug = url.path().strip_prefix('/').unwrap_or_default();
+            if !valid_id(slug.strip_suffix('/').unwrap_or(slug)) {
                 return Err("无效的b23.tv短链接".into());
             }
             let normalized = format!("https://b23.tv{}", url.path().trim_end_matches('/'));
@@ -89,17 +105,15 @@ pub fn source(input: &str) -> Result<Source, String> {
                 url: normalized,
             });
         }
-        if !["bilibili.com", "www.bilibili.com", "m.bilibili.com"].contains(&host.as_str()) {
+        if !["bilibili.com", "www.bilibili.com", "m.bilibili.com"].contains(&host) {
             return Err("不支持的视频链接".into());
         }
     }
-    let re = Regex::new(r"(?i)(?:^|/)(BV[0-9A-Za-z]{10}|av[0-9]+)(?:$|[/?#\s])").unwrap();
-    let id = re
+    let id = BILI_ID
         .captures(input)
         .and_then(|c| c.get(1))
         .ok_or("请输入BV号、av号或支持的视频链接")?
-        .as_str()
-        .to_owned();
+        .as_str();
     let id = format!(
         "{}{}",
         if id[..2].eq_ignore_ascii_case("av") {
@@ -129,7 +143,10 @@ pub fn short_link_hop(url: &Url) -> bool {
 /// 展开短链接时只在b23.tv内部跟随重定向；跳往bilibili.com等其他地址时停下，
 /// 只读取Location，不请求目标页面（无Cookie的请求常被B站以412拒绝）。
 pub fn short_link_follow(url: &Url) -> bool {
-    short_link_hop(url) && url.host_str().is_some_and(|host| host.eq_ignore_ascii_case("b23.tv"))
+    short_link_hop(url)
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("b23.tv"))
 }
 /// 把短链接重定向的Location解析为B站地址，HTTP改为HTTPS后再交给source()；非B站地址返回None。
 pub fn short_link_target(base: &Url, location: &str) -> Option<Url> {
@@ -164,10 +181,10 @@ pub fn safe_name(name: &str) -> String {
     if value.is_empty() {
         return "video".into();
     }
-    if Regex::new(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)")
-        .unwrap()
-        .is_match(&value)
-    {
+    if DEVICE_NAME.is_match(&value) {
+        if units >= NAME_UNITS && value.encode_utf16().count() == NAME_UNITS {
+            value.pop();
+        }
         value.insert(0, '_');
     }
     value
@@ -176,21 +193,62 @@ pub fn fps(value: &serde_json::Value) -> f64 {
     if let Some(n) = value.as_f64() {
         return n.max(0.0);
     }
-    let parts: Vec<_> = value.as_str().unwrap_or("").split('/').collect();
-    let a = parts[0].parse::<f64>().unwrap_or(0.0);
-    let b = parts
-        .get(1)
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    if b > 0.0 && a.is_finite() {
-        a / b
+    let raw = value.as_str().unwrap_or_default();
+    let (numerator, denominator) = raw.split_once('/').unwrap_or((raw, "1"));
+    let a = numerator.parse::<f64>().unwrap_or_default();
+    let b = denominator.parse::<f64>().unwrap_or_default();
+    let result = a / b;
+    if a > 0.0 && b > 0.0 && result.is_finite() {
+        result
     } else {
         0.0
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_links_keep_canonical_ids() {
+        assert_eq!(
+            source("https://twitter.com/u/status/123/video/2?s=20")
+                .unwrap()
+                .key,
+            source("https://x.com/i/web/status/123").unwrap().key
+        );
+        assert_eq!(
+            source("https://youtu.be/jNQXAC9IVRw/").unwrap().key,
+            source("https://youtube.com/shorts/jNQXAC9IVRw")
+                .unwrap()
+                .key
+        );
+        for raw in [
+            "https://b23.tv/",
+            "https://b23.tv/a/b",
+            "https://youtu.be/too-short",
+            "https://x.com/name/status/１２",
+            "https://youtube.com/shorts/invalid!",
+        ] {
+            assert!(source(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn reserved_prefix_stays_inside_filename_budget() {
+        let output = safe_name(&format!("con.{}", "🦀".repeat(68)));
+        assert!(output.starts_with("_con."));
+        assert!(output.encode_utf16().count() <= NAME_UNITS);
+    }
+
+    #[test]
+    fn frame_rates_must_be_finite_and_positive() {
+        let fps_of = |s| fps(&serde_json::Value::String(s));
+        assert!((fps_of("60000/1001".into()) - 59.94).abs() < 0.001);
+        for bad in ["-10", "60/0", "0/0", "5/1/3", "inf", "1e300/1e-300"] {
+            assert_eq!(fps_of(bad.into()), 0.0);
+        }
+    }
+
     #[test]
     fn youtube_aliases_deduplicate() {
         assert_eq!(
