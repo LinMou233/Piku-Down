@@ -1,6 +1,6 @@
 [package]
 name = "piku-core"
-version = "1.7.3"
+version = "1.7.4"
 edition = "2021"
 license = "MIT"
 
@@ -23,3 +23,6 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
